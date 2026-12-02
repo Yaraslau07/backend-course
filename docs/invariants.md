@@ -27,7 +27,8 @@ Every transaction that touches more than one of these locks them **in this order
 1. `rbac_policy_state` (the shared RBAC invariant lock: role assignments, blocking, deletion)
 2. `users` row
 3. challenge row (registration, login, email change, deletion)
-4. job row (`deletion_jobs`, `storage_cleanup_jobs`)
+4. session row (`auth_sessions`; refresh takes the user row `FOR SHARE`, D90)
+5. job row (`deletion_jobs`, `storage_cleanup_jobs`)
 
 Transactions are explicit (`dataSource.transaction(async (manager) => …)`); no ambient `@Transactional()`.
 
@@ -141,9 +142,10 @@ email (cleartext), password, password hash, OTP, magic-link token, HMAC, JWT, `C
 ## Cookies
 
 - `access_token`: `HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=900`, no `Domain`.
-- `refresh_token`: `HttpOnly; Secure; SameSite=Strict; Path=/auth/refresh; Max-Age=2592000`, no `Domain`.
+- `refresh_token`: `HttpOnly; Secure; SameSite=Strict; Path=/auth; Max-Age=2592000`, no `Domain`. `/auth` so logout receives it; logout also clears the pre-#26 `/auth/refresh` cookie (D92).
 - For a cross-site frontend: `SameSite=None; Secure`, switched on with `COOKIE_SAME_SITE=none` (D42). Tokens never appear in a body, a JS-readable header or a URL.
-- JWT: HS256 only, separate secrets, claims `sub iss aud iat exp token_use sv`, 30 s clock tolerance, no `jti`, roles or PII. `sv` is the user's session version; a token without it reads as 0 (D83).
+- JWT: HS256 only, separate secrets, claims `sub iss aud iat exp token_use sv sid`, plus `gen` on refresh tokens; 30 s clock tolerance, no `jti`, roles or PII. `sv` is the user's session version (D83); `sid` the server-side session, required (D90, D93); `gen` the session's rotation step (D91).
+- **Sessions (issue #26, D90–D92):** one `auth_sessions` row per login, holding no token. Every access check reads it with the user (revoked or expired → `401`, category `revoked`). Refresh rotates: only the current `gen` works; the previous one within 10 s is a parallel refresh (401, kept), any older one revokes the session (`reuse_detected`). Logout revokes the session either cookie names, even an expired one.
 
 ## Background work
 

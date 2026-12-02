@@ -46,6 +46,26 @@ The expression and opclass indexes have `synchronize: false` index declarations 
 
 C13 adds `idx_users_photo_key` for cleanup/reference checks. It does not add a new job table: photo replacement/clearing writes the existing `storage_cleanup_jobs` row in the same transaction as dropping the reference. Workers hold a `FOR UPDATE SKIP LOCKED` job lock through bounded storage deletion, then commit success or a one-minute retry; the fifth unsuccessful attempt becomes `failed` with `next_attempt_at = NULL`.
 
+## auth_sessions
+
+One row per login (issue #26, D90). No token, IP or user agent is stored.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | uuid | primary key; `sid` in both tokens |
+| `user_id` | uuid | → `users` (`fk_auth_sessions_user`); rows are deleted when the user is anonymized |
+| `refresh_generation` | integer, default 0 | the only refresh token that works carries this as `gen` (D91) |
+| `created_at`, `last_used_at` | timestamptz(3) | `last_used_at` is the last rotation; the reuse grace window counts from it |
+| `expires_at` | timestamptz(3) | 30 days from the last rotation, like the refresh token |
+| `revoked_at`, `revoked_reason` | timestamptz(3), `auth_session_revoked_reason` | `logout` or `reuse_detected` |
+
+| Constraint / index | Rule |
+|---|---|
+| `ck_auth_sessions_generation` | not negative |
+| `ck_auth_sessions_revoked` | `revoked_at` and `revoked_reason` are set together |
+| `idx_auth_sessions_user_id` | anonymization deletes a user's rows |
+| `idx_auth_sessions_expires_at`, `idx_auth_sessions_revoked_at` | retention deletes rows revoked or expired more than 30 days ago |
+
 ## Email challenges
 
 Four tables with the same columns: `registration_challenges`, `login_challenges`, `email_change_challenges`, `deletion_challenges` (D13).

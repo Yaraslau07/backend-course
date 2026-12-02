@@ -25,7 +25,8 @@ The order the assignment is being built in, and why. Update the status column as
 | C18. History | 3 | 2.3 | ✅ done (PR #19) |
 | C19. Storage | 3 | 2.4 | ✅ done (PR #21) |
 | C20. Final audit | | all | ✅ done (PRs #22, #23) |
-| C21. Step-up auth for email change and deletion | hardening | 1.2, 1.5, 1.6 (amended, D82) | 🔍 in review (issue #27, D82–D85) |
+| C21. Step-up auth for email change and deletion | hardening | 1.2, 1.5, 1.6 (amended, D82) | ✅ done (PR #28) |
+| C22. Revocable sessions: rotation and logout | hardening | 1.2, 1.3 (amended, D89) | 🔍 in review (issue #26, D89–D93) |
 
 Each checkpoint is one branch and one PR. The next one starts only after the previous PR is merged.
 
