@@ -28,6 +28,8 @@ export interface JwtClaims {
   exp: number;
   token_use: TokenUse;
   sv: number;
+  sid: string;
+  gen?: number;
 }
 
 /** `users.session_version` is a Postgres `integer`. */
@@ -39,6 +41,7 @@ export interface JwtExpectations {
   use: TokenUse;
   /** Seconds since the epoch. */
   now: number;
+  ignoreExpiry?: boolean;
 }
 
 export type JwtVerification =
@@ -157,6 +160,15 @@ export function verifyJwt(
 
   return {
     ok: true,
-    claims: { sub, iss, aud, iat, exp, token_use: expected.use, sv },
+    claims: {
+      sub,
+      iss,
+      aud,
+      iat,
+      exp,
+      token_use: expected.use,
+      sv,
+      sid: String(claims.sid),
+    },
   };
 }

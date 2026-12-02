@@ -19,6 +19,7 @@ import {
 import type { LoginDto } from './dto/login.dto';
 import type { LoginConfirmDto } from './dto/login-confirm.dto';
 import type { LoginResendDto } from './dto/login-resend.dto';
+import { AuthSessions } from './auth-sessions';
 import { PasswordHasher } from './password-hasher';
 import { TokenService, type TokenPair } from './tokens/token.service';
 
@@ -60,6 +61,7 @@ export class LoginService implements OnModuleInit {
     private readonly tokens: TokenService,
     private readonly challenges: ChallengeEngine,
     private readonly limiter: RateLimiter,
+    private readonly sessions: AuthSessions,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -120,7 +122,11 @@ export class LoginService implements OnModuleInit {
     if (user.status !== 'active') this.refuseLogin('user_inactive', user.id);
 
     if (!this.config.get('LOGIN_EMAIL_CONFIRMATION_ENABLED')) {
-      const pair = this.tokens.issuePair(user.id, user.session_version);
+      void this.sessions;
+      const pair = this.tokens.issuePair(user.id, user.session_version, {
+        id: '',
+        generation: 0,
+      });
       this.event('login', 'success', { userId: user.id });
       return { kind: 'session', pair };
     }
@@ -152,7 +158,10 @@ export class LoginService implements OnModuleInit {
         if (!checked.ok) return checked;
         // Signed before the claim and the commit: if signing fails, the transaction rolls back and
         // the same code can be tried again (spec 1.2 §1.3.2).
-        const pair = this.tokens.issuePair(userId, user!.session_version);
+        const pair = this.tokens.issuePair(userId, user!.session_version, {
+          id: '',
+          generation: 0,
+        });
         if (
           !(await this.challenges.claim(
             manager,

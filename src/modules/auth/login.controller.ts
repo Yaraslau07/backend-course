@@ -8,6 +8,7 @@ import {
 } from '@nestjs/swagger';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
+import { ACCESS_COOKIE } from '@/core/app/configure-app';
 import { Public } from '@/core/authorization/route-access';
 import { RateLimit } from '@/core/rate-limit/rate-limit.decorator';
 
@@ -112,8 +113,14 @@ export class LoginController {
   @ApiOperation({
     summary: 'Clear both cookies (always 204, with or without a session)',
   })
-  logout(@Res({ passthrough: true }) reply: FastifyReply): void {
+  async logout(
+    @Req() request: FastifyRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ): Promise<void> {
     this.cookies.clear(reply);
-    this.sessions.logout();
+    await this.sessions.logout(
+      this.cookies.read(request, REFRESH_COOKIE),
+      this.cookies.read(request, ACCESS_COOKIE),
+    );
   }
 }

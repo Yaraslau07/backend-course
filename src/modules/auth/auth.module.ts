@@ -5,6 +5,8 @@ import { RbacModule } from '@/modules/rbac/rbac.module';
 
 import { AccessAuthenticator } from './access-authenticator';
 import { AuthCookies } from './auth-cookies';
+import { AuthSessionRetention } from './auth-session-retention';
+import { AuthSessions } from './auth-sessions';
 import { LoginController } from './login.controller';
 import { LoginService } from './login.service';
 import { PasswordHasher } from './password-hasher';
@@ -26,6 +28,8 @@ import { TokenService } from './tokens/token.service';
     LoginService,
     SessionService,
     StepUpAuth,
+    AuthSessions,
+    AuthSessionRetention,
   ],
   // The route guard (core/authorization) runs the access check on every protected route.
   // Users: step-up before email change and deletion, and a new pair after an email change (#27).
@@ -35,6 +39,7 @@ import { TokenService } from './tokens/token.service';
     AuthCookies,
     StepUpAuth,
     TokenService,
+    AuthSessions,
   ],
 })
 export class AuthModule {}

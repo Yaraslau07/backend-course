@@ -3,10 +3,10 @@ import { randomUUID } from 'node:crypto';
 import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { DataSource } from 'typeorm';
 
-import { TokenService } from '@/modules/auth/tokens/token.service';
 import { RbacBootstrap } from '@/modules/rbac/rbac-bootstrap';
 
 import { createUser } from './auth';
+import { pairFor } from './sessions';
 
 /**
  * RBAC state for e2e suites. app_test is shared and persistent, so suites never assume an empty
@@ -65,8 +65,11 @@ export async function roleId(db: DataSource, name: string): Promise<string> {
 }
 
 /** An access token for a user, signed like a real login (no rate limit, no password check). */
-export function accessFor(app: NestFastifyApplication, userId: string): string {
-  return app.get(TokenService).issuePair(userId, 0).access;
+export async function accessFor(
+  app: NestFastifyApplication,
+  userId: string,
+): Promise<string> {
+  return (await pairFor(app, userId)).access;
 }
 
 export interface Actor {
@@ -92,7 +95,7 @@ export async function actorWithRoles(
   return {
     id: user.id,
     email: user.email,
-    cookies: { access_token: accessFor(app, user.id) },
+    cookies: { access_token: await accessFor(app, user.id) },
   };
 }
 

@@ -21,6 +21,8 @@ export interface UserSession {
 declare module 'fastify' {
   interface FastifyRequest {
     authUserId?: string;
+    /** The server-side session the access token names (issue #26). */
+    authSessionId?: string;
   }
 }
 

@@ -5,6 +5,7 @@ import { DataSource } from 'typeorm';
 import { AppException } from '@/core/errors/app.exception';
 
 import type { UserSession } from './access-authenticator';
+import { AuthSessions } from './auth-sessions';
 import { TokenService, type TokenPair } from './tokens/token.service';
 
 /**
@@ -20,6 +21,7 @@ export class SessionService {
   constructor(
     @InjectDataSource() private readonly db: DataSource,
     private readonly tokens: TokenService,
+    private readonly sessions: AuthSessions,
   ) {}
 
   /**
@@ -40,7 +42,10 @@ export class SessionService {
     if (rows[0].session_version !== checked.claims.sv)
       this.refuse('revoked', userId);
 
-    const pair = this.tokens.issuePair(userId, rows[0].session_version);
+    const pair = this.tokens.issuePair(userId, rows[0].session_version, {
+      id: '',
+      generation: 0,
+    });
     this.logger.log(
       { event: 'refresh', result: 'success', userId },
       'session refreshed',
@@ -48,8 +53,10 @@ export class SessionService {
     return pair;
   }
 
-  logout(): void {
+  logout(refreshToken?: string, accessToken?: string): Promise<void> {
+    void [refreshToken, accessToken, this.sessions];
     this.logger.log({ event: 'logout', result: 'success' }, 'cookies cleared');
+    return Promise.resolve();
   }
 
   private refuse(category: string, userId?: string): never {

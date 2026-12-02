@@ -24,6 +24,7 @@ import {
 } from '@/modules/storage/object-storage';
 import { MailService, MailUnavailableError } from '@/core/mail/mail.service';
 import { StepUpAuth } from '@/modules/auth/step-up';
+import { AuthSessions } from '@/modules/auth/auth-sessions';
 import {
   TokenService,
   type TokenPair,
@@ -58,6 +59,7 @@ export class UsersUpdateService {
     private readonly stepUp: StepUpAuth,
     private readonly tokens: TokenService,
     private readonly mail: MailService,
+    private readonly sessions: AuthSessions,
   ) {}
 
   async patch(
@@ -233,7 +235,9 @@ export class UsersUpdateService {
     actor: string,
     target: string,
     raw: unknown,
+    sessionId?: string,
   ): Promise<{ profile: SafeProfile; pair: TokenPair }> {
+    void [sessionId, this.sessions];
     this.self(actor, target);
     const input = challengeInput(raw);
     const outcome = await this.db.transaction(
@@ -280,7 +284,10 @@ export class UsersUpdateService {
               'replaced',
             );
           // Before commit: a signing failure (503) rolls the change back and the code stays usable.
-          const pair = this.tokens.issuePair(actor, updated.session_version);
+          const pair = this.tokens.issuePair(actor, updated.session_version, {
+            id: '',
+            generation: 0,
+          });
           await manager.query('RELEASE SAVEPOINT email_update');
           return {
             ok: true,

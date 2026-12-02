@@ -11,6 +11,7 @@ import { RbacPermissionSeeds } from '@/modules/rbac/permission-seeds';
 
 import { createUser, ip, PASSWORD, send } from './utils/auth';
 import { createTestApp } from './utils/create-test-app';
+import { pairFor } from './utils/sessions';
 import { LogCapture } from './utils/log-capture';
 import { resetRateLimits } from './utils/rate-limits';
 import {
@@ -142,7 +143,7 @@ describe('a database outage is 503, never 401 (spec 1.2 §1.3.4, 1.3 §1.3.1)', 
 
   it('refresh answers 503 with no Set-Cookie when the user lookup fails', async () => {
     const user = await createUser(app);
-    const refresh = app.get(TokenService).issuePair(user.id, 0).refresh;
+    const refresh = (await pairFor(app, user.id)).refresh;
     const lookup = breakUserLookup();
     const res = await send(app, '/auth/refresh', {
       cookies: { refresh_token: refresh },

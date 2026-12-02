@@ -9,7 +9,6 @@ import { DataSource } from 'typeorm';
 
 import type { AppConfig } from '@/core/config/config.types';
 import { RateLimiter } from '@/core/rate-limit/rate-limiter.service';
-import { TokenService } from '@/modules/auth/tokens/token.service';
 import type { SafeProfile } from '@/modules/users/safe-profile';
 import { USER_STATUSES } from '@/modules/users/users.types';
 import {
@@ -31,6 +30,7 @@ import {
   tokenFrom,
 } from './utils/auth';
 import { createTestApp } from './utils/create-test-app';
+import { pairFor } from './utils/sessions';
 import { LogCapture } from './utils/log-capture';
 import { waitForMail, waitForMailCount } from './utils/mailpit';
 import { resetRateLimits } from './utils/rate-limits';
@@ -63,13 +63,6 @@ afterAll(async () => {
 });
 
 const email = () => `update-${randomUUID()}@example.com`;
-async function sessionVersion(userId: string): Promise<number> {
-  const [row] = await db.query<{ session_version: number }[]>(
-    `SELECT session_version FROM users WHERE id = $1`,
-    [userId],
-  );
-  return row.session_version;
-}
 async function call(
   method: 'PATCH' | 'POST' | 'PUT' | 'DELETE' | 'GET',
   path: string,
@@ -298,9 +291,7 @@ describe('profile PATCH (spec 1.5)', () => {
     const fresh: Actor = {
       ...actor,
       cookies: {
-        access_token: app
-          .get(TokenService)
-          .issuePair(actor.id, await sessionVersion(actor.id)).access,
+        access_token: (await pairFor(app, actor.id)).access,
       },
     };
     expect((await call('GET', `/users/${actor.id}`, fresh)).statusCode).toBe(
