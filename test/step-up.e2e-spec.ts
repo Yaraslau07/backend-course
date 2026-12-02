@@ -7,7 +7,7 @@ import type { AppConfig } from '@/core/config/config.types';
 import { MailService } from '@/core/mail/mail.service';
 import { type JwtClaims, signJwt } from '@/modules/auth/tokens/jwt';
 
-import { codeFrom, createUser, ip, PASSWORD } from './utils/auth';
+import { codeFrom, createUser, decodeJwt, ip, PASSWORD } from './utils/auth';
 import { createTestApp } from './utils/create-test-app';
 import { pairFor } from './utils/sessions';
 import { LogCapture } from './utils/log-capture';
@@ -242,9 +242,13 @@ describe('an email change revokes other sessions (issue #27, D83)', () => {
     ).toBe(true);
   });
 
-  it('reads a token signed before the claim existed as version 0', async () => {
+  it('reads a token without sv as version 0 (its session must still be live, D93)', async () => {
     const actor = await member();
     const now = Math.floor(Date.now() / 1000);
+    const { sid } = decodeJwt((await pairFor(app, actor.id)).access)
+      .payload as {
+      sid: string;
+    };
     const legacy = signJwt(
       {
         sub: actor.id,
@@ -253,6 +257,7 @@ describe('an email change revokes other sessions (issue #27, D83)', () => {
         iat: now,
         exp: now + 900,
         token_use: 'access',
+        sid,
       } as Omit<JwtClaims, 'sv'> as JwtClaims,
       config.JWT_ACCESS_SECRET,
     );

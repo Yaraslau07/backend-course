@@ -235,9 +235,8 @@ export class UsersUpdateService {
     actor: string,
     target: string,
     raw: unknown,
-    sessionId?: string,
+    sessionId: string,
   ): Promise<{ profile: SafeProfile; pair: TokenPair }> {
-    void [sessionId, this.sessions];
     this.self(actor, target);
     const input = challengeInput(raw);
     const outcome = await this.db.transaction(
@@ -283,11 +282,20 @@ export class UsersUpdateService {
               actor,
               'replaced',
             );
+          // The confirming device keeps its session (D90): one rotation step on, at the new
+          // version. If the session ended meanwhile (logout elsewhere, reuse), nothing changes.
+          const session = await this.sessions.advance(
+            manager,
+            actor,
+            sessionId,
+          );
+          if (!session) throw new AppException('invalid_session');
           // Before commit: a signing failure (503) rolls the change back and the code stays usable.
-          const pair = this.tokens.issuePair(actor, updated.session_version, {
-            id: '',
-            generation: 0,
-          });
+          const pair = this.tokens.issuePair(
+            actor,
+            updated.session_version,
+            session,
+          );
           await manager.query('RELEASE SAVEPOINT email_update');
           return {
             ok: true,

@@ -28,7 +28,9 @@ export interface JwtClaims {
   exp: number;
   token_use: TokenUse;
   sv: number;
+  /** The server-side session (`auth_sessions.id`) both tokens belong to (issue #26, D90). */
   sid: string;
+  /** Refresh tokens only: the session's rotation step this token was issued at (D90, D91). */
   gen?: number;
 }
 
@@ -41,6 +43,10 @@ export interface JwtExpectations {
   use: TokenUse;
   /** Seconds since the epoch. */
   now: number;
+  /**
+   * Logout only (D92): an expired but authentic token still names the session to revoke. Every
+   * other check (signature, claims, kind) still applies.
+   */
   ignoreExpiry?: boolean;
 }
 
@@ -151,11 +157,18 @@ export function verifyJwt(
     exp <= iat ||
     iat > expected.now + CLOCK_TOLERANCE_SECONDS ||
     !isTime(sv) ||
-    sv > MAX_SESSION_VERSION
+    sv > MAX_SESSION_VERSION ||
+    typeof claims.sid !== 'string' ||
+    !UUID.test(claims.sid) ||
+    // `gen` belongs to refresh tokens only; anything else is not a token we signed (D90).
+    (expected.use === 'refresh'
+      ? !isTime(claims.gen) || claims.gen > MAX_SESSION_VERSION
+      : claims.gen !== undefined)
   ) {
     return fail('claims');
   }
-  if (exp <= expected.now - CLOCK_TOLERANCE_SECONDS) return fail('expired');
+  if (!expected.ignoreExpiry && exp <= expected.now - CLOCK_TOLERANCE_SECONDS)
+    return fail('expired');
   if (claims.token_use !== expected.use) return fail('token_use');
 
   return {
@@ -168,7 +181,8 @@ export function verifyJwt(
       exp,
       token_use: expected.use,
       sv,
-      sid: String(claims.sid),
+      sid: claims.sid,
+      ...(expected.use === 'refresh' ? { gen: claims.gen as number } : {}),
     },
   };
 }

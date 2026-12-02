@@ -97,6 +97,9 @@ const claims = (sub: string, overrides: Record<string, unknown> = {}) => {
     iat,
     exp: iat + 900,
     token_use: 'access',
+    // Required since issue #26 (D93); a random one names no session, which is fine for these
+    // cases: each is refused before the session is looked at.
+    sid: randomUUID(),
     ...overrides,
   };
 };

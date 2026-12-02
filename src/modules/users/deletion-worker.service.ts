@@ -199,6 +199,11 @@ export class DeletionWorker implements OnModuleInit, OnModuleDestroy {
         await manager.query(`DELETE FROM ${table} WHERE user_id = $1`, [
           job.user_id,
         ]);
+      // The user's sessions go with the account (issue #26, D90); every token is dead already,
+      // since only an active user authenticates.
+      await manager.query(`DELETE FROM auth_sessions WHERE user_id = $1`, [
+        job.user_id,
+      ]);
       const [, removed] = await manager.query<[unknown[], number]>(
         `DELETE FROM user_roles WHERE user_id = $1`,
         [job.user_id],

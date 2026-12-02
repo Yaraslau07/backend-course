@@ -111,7 +111,8 @@ describe('a database outage is 503, never 401 (spec 1.2 §1.3.4, 1.3 §1.3.1)', 
       sql: string,
       ...rest: unknown[]
     ) =>
-      /FROM users WHERE id = \$1/.test(sql)
+      // The plain lookup, and the access check's user + session join (issue #26).
+      /FROM users\b[\s\S]*WHERE (u\.)?id = \$1/.test(sql)
         ? Promise.reject(
             Object.assign(new Error('connect ECONNREFUSED'), {
               code: 'ECONNREFUSED',

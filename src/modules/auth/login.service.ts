@@ -122,11 +122,15 @@ export class LoginService implements OnModuleInit {
     if (user.status !== 'active') this.refuseLogin('user_inactive', user.id);
 
     if (!this.config.get('LOGIN_EMAIL_CONFIRMATION_ENABLED')) {
-      void this.sessions;
-      const pair = this.tokens.issuePair(user.id, user.session_version, {
-        id: '',
-        generation: 0,
-      });
+      // A new server-side session per login (D90), signed before commit: a signing failure
+      // leaves no session row behind.
+      const pair = await this.db.transaction(async (manager) =>
+        this.tokens.issuePair(
+          user.id,
+          user.session_version,
+          await this.sessions.create(manager, user.id),
+        ),
+      );
       this.event('login', 'success', { userId: user.id });
       return { kind: 'session', pair };
     }
@@ -158,10 +162,11 @@ export class LoginService implements OnModuleInit {
         if (!checked.ok) return checked;
         // Signed before the claim and the commit: if signing fails, the transaction rolls back and
         // the same code can be tried again (spec 1.2 §1.3.2).
-        const pair = this.tokens.issuePair(userId, user!.session_version, {
-          id: '',
-          generation: 0,
-        });
+        const pair = this.tokens.issuePair(
+          userId,
+          user!.session_version,
+          await this.sessions.create(manager, userId),
+        );
         if (
           !(await this.challenges.claim(
             manager,

@@ -12,8 +12,14 @@ import {
 } from './tokens/token.service';
 
 export const REFRESH_COOKIE = 'refresh_token';
-/** The refresh cookie is sent to the refresh endpoint only (spec 1.2 §1.3.3). */
-export const REFRESH_COOKIE_PATH = '/auth/refresh';
+/**
+ * The refresh cookie goes to `/auth/*` only: refresh needs it, and so does logout, to revoke the
+ * session after the 15-minute access cookie is gone (issue #26, D92). Spec 1.2 §1.3.3 had
+ * `/auth/refresh`; the agreed amendment is D89.
+ */
+export const REFRESH_COOKIE_PATH = '/auth';
+/** Where refresh cookies were set before issue #26. Logout clears that path too (D92). */
+export const LEGACY_REFRESH_COOKIE_PATH = '/auth/refresh';
 
 type CookieName = typeof ACCESS_COOKIE | typeof REFRESH_COOKIE;
 
@@ -56,6 +62,12 @@ export class AuthCookies {
       .setCookie(REFRESH_COOKIE, '', {
         ...expired,
         path: REFRESH_COOKIE_PATH,
+      })
+      // A browser keys cookies by name and path: a pre-#26 cookie survives unless cleared at its
+      // own path. Harmless when there is none.
+      .setCookie(REFRESH_COOKIE, '', {
+        ...expired,
+        path: LEGACY_REFRESH_COOKIE_PATH,
       });
   }
 
