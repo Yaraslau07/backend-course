@@ -82,10 +82,15 @@ A running list of what's still outstanding. Check it before assuming something i
 - **Before the bootstrap there is no `user` role,** so an activation assigns nothing; the bootstrap then gives `user` to every active user without roles.
 
 ## Authentication
-- **Sessions are stateless (spec 1.2):** a refresh token can't be revoked before its 30-day `exp`, and reuse after rotation isn't detected. Blocking or deleting the user is the only way to end a session early, because every token is checked against the user's current status.
+- **Sessions are revocable per user, not per token (D83):** no token is stored, so one refresh token can't be revoked on its own, and reuse after rotation isn't detected. Bumping `users.session_version` ends every session of that user at once; an email change does this. Blocking or deleting the user also ends them, through the status check. Logout still only clears the cookies of the device that calls it.
+- **Tokens without `sv`** (signed before issue #27) read as version 0, so the deploy signs no one out. Once 30 days (the refresh lifetime) have passed since the deploy, the claim could be made required.
+- **Nothing else bumps the session version yet.** A future password change should bump it too.
 - **Key rotation:** `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` are single keys. Changing one signs everyone out of that kind of token; there is no key ring like the user-list cursor has.
 
 ## Email challenges
+- **Step-up only at the start (D84):** the password is asked when an email change or a deletion challenge starts. Resend and confirm rely on that, plus the mailed secret and the session; a deletion replay (`@Replay`) needs neither.
+- **Old-address notices are best effort (D85):** they are sent after commit, and a mail failure is only logged (`email_change_notice`, `unavailable`). An SMTP outage at that moment loses the notice; there is no outbox.
+- **No admin path to change an email (D85):** a user who lost their mailbox can't be moved to a new address through the API. Doing it in SQL must also bump `session_version` and consume the user's open `email_change` challenges.
 - `resend_cooldown` is a 429 like the spec says; email change and deletion reserve their five-emails/hour quotas in the challenge transaction.
 
 ## Mail
