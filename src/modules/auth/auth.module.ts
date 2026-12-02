@@ -11,6 +11,7 @@ import { PasswordHasher } from './password-hasher';
 import { RegistrationController } from './registration.controller';
 import { RegistrationService } from './registration.service';
 import { SessionService } from './session.service';
+import { StepUpAuth } from './step-up';
 import { TokenService } from './tokens/token.service';
 
 @Module({
@@ -24,8 +25,16 @@ import { TokenService } from './tokens/token.service';
     AccessAuthenticator,
     LoginService,
     SessionService,
+    StepUpAuth,
   ],
   // The route guard (core/authorization) runs the access check on every protected route.
-  exports: [PasswordHasher, AccessAuthenticator, AuthCookies],
+  // Users: step-up before email change and deletion, and a new pair after an email change (#27).
+  exports: [
+    PasswordHasher,
+    AccessAuthenticator,
+    AuthCookies,
+    StepUpAuth,
+    TokenService,
+  ],
 })
 export class AuthModule {}

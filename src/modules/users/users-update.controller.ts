@@ -180,7 +180,9 @@ export class UsersUpdateController {
     @Param('userId') target: string,
     @Body() body: unknown,
   ) {
-    return this.users.confirmEmail(actor, target, body);
+    return this.users
+      .confirmEmail(actor, target, body)
+      .then((result) => result.profile);
   }
   @Put('photo')
   @RequirePermission('users', 'update')

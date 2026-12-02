@@ -66,7 +66,7 @@ export async function roleId(db: DataSource, name: string): Promise<string> {
 
 /** An access token for a user, signed like a real login (no rate limit, no password check). */
 export function accessFor(app: NestFastifyApplication, userId: string): string {
-  return app.get(TokenService).issuePair(userId).access;
+  return app.get(TokenService).issuePair(userId, 0).access;
 }
 
 export interface Actor {

@@ -4,7 +4,7 @@ import { duplicateJsonKey } from '@/core/app/json-keys';
 import {
   patchFields,
   normalizePatch,
-  emailInput,
+  emailChangeInput,
   challengeInput,
 } from './update-input';
 
@@ -18,23 +18,27 @@ describe('C13 update inputs', () => {
       { id: 'x' },
       { photoUrl: null },
       { roles: [] },
+      // Issue #27 (D85): an email only changes through the owner's confirmed challenge.
+      { email: 'new@example.com' },
+      { displayName: null, email: 'new@example.com' },
     ]) {
       expect(() => patchFields(input)).toThrow(AppException);
     }
     expect(patchFields({ displayName: null })).toEqual({ displayName: null });
   });
-  it('normalizes names and emails, retains plus tags, and preserves explicit null', () => {
+  it('normalizes names, preserves explicit null and never yields an email', () => {
     expect(
       normalizePatch({
         displayName: '  E\u0301va  ',
-        email: ' User+Tag@Example.com ',
         status: 'blocked',
       }),
     ).toEqual({
       displayName: 'Éva',
-      email: 'user+tag@example.com',
       status: 'blocked',
     });
+    expect(normalizePatch({ email: 'x@example.com' })).not.toHaveProperty(
+      'email',
+    );
     expect(normalizePatch({ displayName: null })).toEqual({
       displayName: null,
     });
@@ -49,24 +53,29 @@ describe('C13 update inputs', () => {
     { displayName: 'a\u0000' },
     { displayName: 'a\u009f' },
     { displayName: 'a'.repeat(81) },
-    { email: null },
-    { email: 'invalid' },
     { status: null },
     { status: 'deleted' },
     { status: 'pending' },
   ])('rejects invalid values %j', (input) => {
     expect(() => normalizePatch(input)).toThrow(AppException);
   });
-  it('requires the exact email request shape', () => {
-    expect(emailInput({ newEmail: ' NEW@Example.com ' })).toBe(
-      'new@example.com',
-    );
+  it('requires the new address and the current password, kept exactly as sent', () => {
+    expect(
+      emailChangeInput({
+        newEmail: ' NEW+Tag@Example.com ',
+        password: ' pw 1 ',
+      }),
+    ).toEqual({ newEmail: 'new+tag@example.com', password: ' pw 1 ' });
     for (const raw of [
-      { email: 'x@example.com' },
-      { newEmail: 'x@example.com', method: 'otp' },
-      { newEmail: null },
+      { newEmail: 'x@example.com' },
+      { password: 'secret 1' },
+      { email: 'x@example.com', password: 'secret 1' },
+      { newEmail: 'x@example.com', password: 'secret 1', method: 'otp' },
+      { newEmail: null, password: 'secret 1' },
+      { newEmail: 'x@example.com', password: '' },
+      { newEmail: 'x@example.com', password: 1 },
     ])
-      expect(() => emailInput(raw)).toThrow(AppException);
+      expect(() => emailChangeInput(raw)).toThrow(AppException);
   });
   it('requires exactly one valid confirmation variant', () => {
     const id = '11111111-1111-4111-8111-111111111111';

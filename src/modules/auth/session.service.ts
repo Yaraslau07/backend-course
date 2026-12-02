@@ -35,7 +35,7 @@ export class SessionService {
     );
     if (rows[0]?.status !== 'active') this.refuse('user_inactive', userId);
 
-    const pair = this.tokens.issuePair(userId);
+    const pair = this.tokens.issuePair(userId, 0);
     this.logger.log(
       { event: 'refresh', result: 'success', userId },
       'session refreshed',

@@ -67,6 +67,12 @@ export function normalizePatch(raw: Record<string, unknown>): ProfilePatch {
 export function emailInput(raw: unknown): string {
   return normalizedEmail(objectInput(raw, ['newEmail']).newEmail);
 }
+export function emailChangeInput(raw: unknown): {
+  newEmail: string;
+  password: string;
+} {
+  throw new Error(`not implemented: ${typeof raw}`);
+}
 export function challengeInput(
   raw: unknown,
   resend = false,

@@ -75,6 +75,28 @@ describe('MailService', () => {
     expect(logged()).not.toContain('481516');
   });
 
+  it('sends an account notice and logs only its template (issue #27)', async () => {
+    const sendMail = jest.fn().mockResolvedValue({});
+    const { service } = serviceWith({ sendMail });
+
+    await service.sendNotice(TO, 'email_changed');
+
+    expect(sendMail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: TO,
+        subject: expect.any(String) as string,
+      }),
+    );
+    expect(info).toHaveBeenCalledWith(
+      {
+        template: 'email_changed_notice',
+        durationMs: expect.any(Number) as number,
+      },
+      'mail sent',
+    );
+    expect(logged()).not.toContain('recipient-7c2a');
+  });
+
   it('turns a transport error into 503 service_unavailable, logging only its code', async () => {
     const error = Object.assign(
       new Error(`Recipient command failed: 550 <${TO}>`),

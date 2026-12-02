@@ -21,7 +21,14 @@ import {
   lockRbacPolicy,
 } from '@/modules/rbac/rbac-invariant';
 
-import { codeFrom, createUser, ip, setStatus, tokenFrom } from './utils/auth';
+import {
+  codeFrom,
+  createUser,
+  ip,
+  PASSWORD,
+  setStatus,
+  tokenFrom,
+} from './utils/auth';
 import { createTestApp } from './utils/create-test-app';
 import { LogCapture } from './utils/log-capture';
 import { waitForMail, waitForMailCount } from './utils/mailpit';
@@ -72,7 +79,20 @@ async function call(
 const patch = (actor: Actor, target: string, body: unknown) =>
   call('PATCH', `/users/${target}`, actor, body);
 const start = (actor: Actor, newEmail: string) =>
-  call('POST', `/users/${actor.id}/email-change`, actor, { newEmail });
+  call('POST', `/users/${actor.id}/email-change`, actor, {
+    newEmail,
+    password: PASSWORD,
+  });
+/** The access cookie a successful email confirmation set (the old one is revoked, D83). */
+const renewed = (
+  actor: Actor,
+  res: { cookies: { name: string; value: string }[] },
+): Actor => ({
+  ...actor,
+  cookies: {
+    access_token: res.cookies.find((c) => c.name === 'access_token')!.value,
+  },
+});
 const confirm = (actor: Actor, challengeId: string, code: string) =>
   call('POST', `/users/${actor.id}/email-change/confirm`, actor, {
     challengeId,
@@ -159,8 +179,9 @@ describe('profile PATCH (spec 1.5)', () => {
     expect(
       (await patch(actor, randomUUID(), { displayName: 'Name' })).statusCode,
     ).toBe(403);
-    for (const body of [{ email: email() }, { status: 'blocked' }])
-      expect((await patch(actor, actor.id, body)).statusCode).toBe(403);
+    expect(
+      (await patch(actor, actor.id, { status: 'blocked' })).statusCode,
+    ).toBe(403);
     expect(
       (await patch(admin, 'absent-id', { displayName: 'Name' })).statusCode,
     ).toBe(404);
@@ -225,21 +246,23 @@ describe('profile PATCH (spec 1.5)', () => {
     },
   );
 
-  it('serializes a unique-email race: exactly one update wins', async () => {
-    const a = await createUser(app);
-    const b = await createUser(app);
+  it('refuses every email write through PATCH, admin or self (issue #27, D85)', async () => {
+    const target = await createUser(app);
     const address = email();
-    const res = await Promise.all([
-      patch(admin, a.id, { email: address }),
-      patch(admin, b.id, { email: address }),
-    ]);
-    expect(res.map((r) => r.statusCode).sort()).toEqual([200, 409]);
-    const [{ count }] = await db.query<{ count: number }[]>(
-      `SELECT count(*)::int AS count FROM users WHERE email = $1`,
-      [address],
-    );
-    expect(count).toBe(1);
     sensitive.push(address);
+    for (const [actor, id] of [
+      [admin, target.id],
+      [admin, admin.id],
+    ] as const) {
+      const res = await patch(actor, id, { email: address });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ code: 'bad_request' });
+    }
+    const [row] = await db.query<{ email: string }[]>(
+      `SELECT email FROM users WHERE id = $1`,
+      [target.id],
+    );
+    expect(row.email).toBe(target.email);
   });
 
   it('blocks/unblocks a target, invalidates challenges and stops the same access token', async () => {
@@ -319,7 +342,7 @@ describe('email change (spec 1.5)', () => {
         method: 'POST',
         url: `/users/${actor.id}/email-change`,
         cookies: actor.cookies,
-        payload: { newEmail: address },
+        payload: { newEmail: address, password: PASSWORD },
       });
       expect(started.statusCode).toBe(202);
       const token = tokenFrom((await waitForMail(address)).text);
@@ -355,7 +378,7 @@ describe('email change (spec 1.5)', () => {
         method: 'POST',
         url: `/users/${actor.id}/email-change`,
         cookies: actor.cookies,
-        payload: { newEmail: address },
+        payload: { newEmail: address, password: PASSWORD },
       });
       expect(res.statusCode).toBe(503);
       const body = res.json<{
@@ -385,6 +408,7 @@ describe('email change (spec 1.5)', () => {
       (
         await call('POST', `/users/${actor.id}/email-change`, admin, {
           newEmail: email(),
+          password: PASSWORD,
         })
       ).statusCode,
     ).toBe(403);
@@ -405,7 +429,8 @@ describe('email change (spec 1.5)', () => {
     expect(res.json<SafeProfile>().email).toBe(attempt.address);
     expect(Object.keys(res.json()).sort()).toEqual(profileFields);
     expect(
-      (await confirm(actor, attempt.challengeId, attempt.code)).statusCode,
+      (await confirm(renewed(actor, res), attempt.challengeId, attempt.code))
+        .statusCode,
     ).toBe(400);
   });
 
@@ -478,22 +503,17 @@ describe('email change (spec 1.5)', () => {
     ).toBe(409);
   });
 
-  it('admin direct email changes consume the pending self challenge', async () => {
+  it('a refused admin email write leaves the pending self challenge usable (issue #27)', async () => {
     const actor = await actorWithRoles(app, ['user']);
     const attempt = await begin(actor);
     const address = email();
     sensitive.push(address);
     expect((await patch(admin, actor.id, { email: address })).statusCode).toBe(
-      200,
+      400,
     );
     expect(
       (await confirm(actor, attempt.challengeId, attempt.code)).statusCode,
-    ).toBe(409);
-    const [row] = await db.query<{ consumed_reason: string }[]>(
-      `SELECT consumed_reason FROM email_change_challenges WHERE id = $1`,
-      [attempt.challengeId],
-    );
-    expect(row.consumed_reason).toBe('admin_override');
+    ).toBe(200);
   });
 });
 

@@ -23,6 +23,7 @@ export interface JwtClaims {
   iat: number;
   exp: number;
   token_use: TokenUse;
+  sv: number;
 }
 
 export interface JwtExpectations {
@@ -144,6 +145,6 @@ export function verifyJwt(
 
   return {
     ok: true,
-    claims: { sub, iss, aud, iat, exp, token_use: expected.use },
+    claims: { sub, iss, aud, iat, exp, token_use: expected.use, sv: 0 },
   };
 }

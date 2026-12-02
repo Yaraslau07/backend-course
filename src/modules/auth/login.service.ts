@@ -117,7 +117,7 @@ export class LoginService implements OnModuleInit {
     if (user.status !== 'active') this.refuseLogin('user_inactive', user.id);
 
     if (!this.config.get('LOGIN_EMAIL_CONFIRMATION_ENABLED')) {
-      const pair = this.tokens.issuePair(user.id);
+      const pair = this.tokens.issuePair(user.id, 0);
       this.event('login', 'success', { userId: user.id });
       return { kind: 'session', pair };
     }
@@ -149,7 +149,7 @@ export class LoginService implements OnModuleInit {
         if (!checked.ok) return checked;
         // Signed before the claim and the commit: if signing fails, the transaction rolls back and
         // the same code can be tried again (spec 1.2 §1.3.2).
-        const pair = this.tokens.issuePair(userId);
+        const pair = this.tokens.issuePair(userId, 0);
         if (
           !(await this.challenges.claim(
             manager,

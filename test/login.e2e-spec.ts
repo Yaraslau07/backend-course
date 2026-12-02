@@ -118,8 +118,10 @@ describe('Login without confirmation (e2e)', () => {
     for (const token of [access, refresh]) {
       expect(token.header).toEqual({ alg: 'HS256', typ: 'JWT' });
       expect(Object.keys(token.payload).sort()).toEqual(
-        ['aud', 'exp', 'iat', 'iss', 'sub', 'token_use'].sort(),
+        // `sv`: the user's session version, so an email change can revoke sessions (D83).
+        ['aud', 'exp', 'iat', 'iss', 'sub', 'sv', 'token_use'].sort(),
       );
+      expect(token.payload.sv).toBe(0);
       expect(token.payload).toMatchObject({
         sub: user.id,
         iss: config.JWT_ISSUER,

@@ -34,6 +34,7 @@ type Row = {
   email: string;
   status: string;
   password_hash?: string | null;
+  session_version?: number;
 };
 
 function setup(
@@ -54,6 +55,7 @@ function setup(
           email: EMAIL,
           status: 'active',
           password_hash: '$argon2id$real',
+          session_version: 2,
         });
   const query = jest.fn((sql: string) => {
     if (sql.includes('password_hash FROM users')) {
@@ -68,6 +70,7 @@ function setup(
                 id: USER,
                 email: EMAIL,
                 status: options.lockedStatus ?? 'active',
+                session_version: 5,
               },
             ],
       );
@@ -175,7 +178,7 @@ describe('LoginService', () => {
         EMAIL,
         '203.0.113.1',
       ]);
-      expect(tokens.issuePair).toHaveBeenCalledWith(USER);
+      expect(tokens.issuePair).toHaveBeenCalledWith(USER, 2);
     });
 
     it('refuses before any hash check when the failure limit is used up', async () => {
@@ -341,7 +344,7 @@ describe('LoginService', () => {
         userId: USER,
         userEligible: true,
       });
-      expect(tokens.issuePair).toHaveBeenCalledWith(USER);
+      expect(tokens.issuePair).toHaveBeenCalledWith(USER, 5);
       expect(engine.claim).toHaveBeenCalledWith(
         expect.anything(),
         'login',

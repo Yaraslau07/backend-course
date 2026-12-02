@@ -41,6 +41,14 @@ export const ERROR_CATALOGUE = {
     status: 403,
     message: 'Your own account can only be deleted through email confirmation.',
   },
+  /**
+   * Issue #27 (D84): the current password given before an email change or a deletion challenge is
+   * wrong. A 403, not a 401: the session is fine, and a 401 would send a client into refresh.
+   */
+  reauthentication_failed: {
+    status: 403,
+    message: 'The password is not correct.',
+  },
 
   /* 404, 409, 413, 415, 429 */
   not_found: { status: 404, message: 'The resource was not found.' },

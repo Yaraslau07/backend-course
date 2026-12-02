@@ -22,6 +22,7 @@ import { CHALLENGE_SCENARIOS } from '@/modules/challenges/challenge-scenarios';
 import { isChallengeId } from '@/modules/challenges/challenge-secrets';
 import type { ChallengeScenario } from '@/core/mail/templates';
 import { RbacAuthorizer } from '@/modules/rbac/rbac-authorizer';
+import { StepUpAuth } from '@/modules/auth/step-up';
 import {
   assertRbacManagerRemains,
   lockRbacPolicy,
@@ -90,6 +91,7 @@ export class UsersDeletionService implements OnModuleInit {
     private readonly challenges: ChallengeEngine,
     private readonly limiter: RateLimiter,
     private readonly replays: IdempotentReplays,
+    private readonly stepUp: StepUpAuth,
   ) {}
 
   onModuleInit(): void {
@@ -103,7 +105,9 @@ export class UsersDeletionService implements OnModuleInit {
   async startChallenge(
     actor: string,
     target: string,
+    raw?: unknown,
   ): Promise<Record<string, unknown>> {
+    void [raw, this.stepUp];
     this.self(actor, target, 'UsersDeletion.challenge');
     const outcome = await this.db.transaction(
       async (manager): Promise<Outcome<Delivery>> => {

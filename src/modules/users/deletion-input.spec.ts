@@ -2,6 +2,7 @@ import { AppException } from '@/core/errors/app.exception';
 
 import {
   assertNoBody,
+  deletionChallengeInput,
   idempotencyKey,
   newTombstone,
   receiptJobId,
@@ -64,6 +65,25 @@ describe('assertNoBody()', () => {
     ['chunked transfer', undefined, { 'transfer-encoding': 'chunked' }],
   ])('refuses %s with 400', (_name, body, headers) => {
     expect(code(() => assertNoBody(body, headers))).toBe('bad_request');
+  });
+});
+
+describe('deletionChallengeInput() (issue #27, D84)', () => {
+  it('returns the current password exactly as sent', () => {
+    expect(deletionChallengeInput({ password: ' secret 1 ' })).toBe(
+      ' secret 1 ',
+    );
+  });
+
+  it.each<[string, unknown]>([
+    ['no body', undefined],
+    ['an empty object', {}],
+    ['an extra field', { password: 'secret 1', reason: 'x' }],
+    ['a non-string password', { password: 12345678 }],
+    ['an empty password', { password: '' }],
+    ['an array', ['secret 1']],
+  ])('refuses %s with 400 bad_request', (_name, body) => {
+    expect(code(() => deletionChallengeInput(body))).toBe('bad_request');
   });
 });
 

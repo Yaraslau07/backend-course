@@ -12,6 +12,7 @@ import {
   type ChallengeMailInput,
   type RenderedMail,
   renderChallengeMail,
+  type AccountNotice,
 } from './templates';
 
 /** The whole send (connect, greeting, transfer) must finish within this, or it is a 503 (D33). */
@@ -85,6 +86,10 @@ export class MailService implements OnModuleInit {
       to,
       renderChallengeMail(input, this.config.get('FRONTEND_URL')),
     );
+  }
+
+  sendNotice(to: string, notice: AccountNotice): Promise<void> {
+    throw new Error(`not implemented: ${to.length} ${notice}`);
   }
 
   async send(to: string, mail: RenderedMail): Promise<void> {

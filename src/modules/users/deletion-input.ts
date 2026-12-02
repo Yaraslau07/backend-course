@@ -33,6 +33,10 @@ export function assertNoBody(
     throw new AppException('bad_request');
 }
 
+export function deletionChallengeInput(raw: unknown): string {
+  throw new Error(`not implemented: ${typeof raw}`);
+}
+
 /** `deleted.<32 lowercase hex>@example.invalid`, random, never derived from the email (spec 1.6 §1.3.6). */
 export function newTombstone(): string {
   return `deleted.${randomBytes(16).toString('hex')}@example.invalid`;

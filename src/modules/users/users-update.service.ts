@@ -22,6 +22,12 @@ import {
   ObjectStorage,
   STORAGE_ADOPTION_LOCK,
 } from '@/modules/storage/object-storage';
+import { MailService } from '@/core/mail/mail.service';
+import { StepUpAuth } from '@/modules/auth/step-up';
+import {
+  TokenService,
+  type TokenPair,
+} from '@/modules/auth/tokens/token.service';
 import { safeProfile, type ProfileRow, type SafeProfile } from './safe-profile';
 import { PhotoNormalizer, type PhotoInput } from './photo-normalizer';
 import {
@@ -49,6 +55,9 @@ export class UsersUpdateService {
     private readonly limiter: RateLimiter,
     private readonly storage: ObjectStorage,
     private readonly photos: PhotoNormalizer,
+    private readonly stepUp: StepUpAuth,
+    private readonly tokens: TokenService,
+    private readonly mail: MailService,
   ) {}
 
   async patch(
@@ -205,7 +214,7 @@ export class UsersUpdateService {
     actor: string,
     target: string,
     raw: unknown,
-  ): Promise<SafeProfile> {
+  ): Promise<{ profile: SafeProfile; pair: TokenPair }> {
     this.self(actor, target);
     const input = challengeInput(raw);
     const outcome = await this.db.transaction(
@@ -268,7 +277,7 @@ export class UsersUpdateService {
       'email confirmation finished',
     );
     if (!outcome.ok) throw outcome.error;
-    return outcome.value;
+    return { profile: outcome.value, pair: { access: '', refresh: '' } };
   }
 
   async upload(

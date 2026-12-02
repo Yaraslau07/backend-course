@@ -17,6 +17,19 @@ export interface RenderedMail {
   html: string;
 }
 
+export const ACCOUNT_NOTICES = [
+  'email_change_requested',
+  'email_changed',
+] as const;
+export type AccountNotice = (typeof ACCOUNT_NOTICES)[number];
+
+export function renderNoticeMail(
+  notice: AccountNotice,
+  at: Date,
+): RenderedMail {
+  throw new Error(`not implemented: ${notice} ${at.toISOString()}`);
+}
+
 /** Spec: a challenge is valid for 10 minutes from when it was sent. */
 const VALID_MINUTES = 10;
 

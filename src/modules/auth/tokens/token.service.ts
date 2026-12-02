@@ -30,13 +30,14 @@ export class TokenService {
    * Both tokens from one `iat`, or `503 service_unavailable` if either can't be signed: the caller
    * sets cookies only after this returns, so a failure never sends half a pair.
    */
-  issuePair(userId: string): TokenPair {
+  issuePair(userId: string, sessionVersion: number): TokenPair {
     const iat = nowSeconds();
     const base = {
       sub: userId,
       iss: this.config.get('JWT_ISSUER'),
       aud: this.config.get('JWT_AUDIENCE'),
       iat,
+      sv: sessionVersion,
     };
     try {
       return {

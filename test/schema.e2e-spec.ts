@@ -211,6 +211,20 @@ describe('Part 1 database schema (e2e)', () => {
       ]);
     });
 
+    it('starts every user at session version 0 and refuses a negative one (D83)', async () => {
+      const id = await createUser();
+      const [row] = (await qr.query(
+        `SELECT session_version FROM users WHERE id = $1`,
+        [id],
+      )) as { session_version: number }[];
+      expect(row.session_version).toBe(0);
+      expect(
+        await violation(`UPDATE users SET session_version = -1 WHERE id = $1`, [
+          id,
+        ]),
+      ).toEqual({ code: CHECK, constraint: 'ck_users_session_version' });
+    });
+
     it('allows a null password hash only for a deleted user', async () => {
       for (const status of ['pending', 'active', 'blocked', 'deleting']) {
         expect(
