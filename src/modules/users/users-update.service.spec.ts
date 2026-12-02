@@ -172,6 +172,24 @@ describe('transactional profile changes', () => {
     expect(s.authorizer.authorize).not.toHaveBeenCalled();
     expect(s.transaction).not.toHaveBeenCalled();
   });
+  it('ends every session on a block by bumping the session version, and only on a block (D87)', async () => {
+    const bumps = (s: ReturnType<typeof setup>) =>
+      s.sql.mock.calls.some(
+        ([text]) =>
+          text.startsWith('UPDATE users') &&
+          text.includes('session_version = session_version + 1'),
+      );
+    const blocked = setup();
+    await blocked.service.patch(actor, other, { status: 'blocked' });
+    expect(bumps(blocked)).toBe(true);
+    const unblocked = setup();
+    unblocked.state.row!.status = 'blocked';
+    await unblocked.service.patch(actor, other, { status: 'active' });
+    expect(bumps(unblocked)).toBe(false);
+    const renamed = setup();
+    await renamed.service.patch(actor, other, { displayName: 'Name' });
+    expect(bumps(renamed)).toBe(false);
+  });
   it('locks policy before user, checks the last holder, and consumes challenges on a block', async () => {
     const s = setup();
     await s.service.patch(actor, other, {
@@ -402,7 +420,7 @@ describe('step-up and notices for email change (issue #27)', () => {
     expect(s.stepUp.verify).not.toHaveBeenCalled();
     expect(bad.stepUp.verify).not.toHaveBeenCalled();
   });
-  it('warns the current address after the challenge mail, best effort', async () => {
+  it('warns the current address once the challenge is committed, best effort', async () => {
     const s = setup();
     await start(s);
     expect(s.mail.sendNotice).toHaveBeenCalledWith(
@@ -410,8 +428,29 @@ describe('step-up and notices for email change (issue #27)', () => {
       'email_change_requested',
     );
     expect(s.mail.sendNotice.mock.invocationCallOrder[0]).toBeGreaterThan(
-      s.challenges.deliver.mock.invocationCallOrder[0],
+      s.transaction.mock.invocationCallOrder[0],
     );
+    // A kept challenge can be resent and confirmed later, so the owner is warned even then (D87).
+    const down = setup();
+    down.challenges.deliver.mockRejectedValue(
+      new AppException('service_unavailable'),
+    );
+    await expect(start(down)).rejects.toMatchObject({
+      code: 'service_unavailable',
+    });
+    expect(down.mail.sendNotice).toHaveBeenCalledWith(
+      row.email,
+      'email_change_requested',
+    );
+    const refused = setup();
+    refused.challenges.issue.mockResolvedValue({
+      ok: false,
+      error: new ChallengeRejected('resend_cooldown', 'cooldown'),
+    });
+    await expect(start(refused)).rejects.toMatchObject({
+      code: 'resend_cooldown',
+    });
+    expect(refused.mail.sendNotice).not.toHaveBeenCalled();
     const smtp = setup();
     smtp.mail.sendNotice.mockRejectedValue(
       new AppException('service_unavailable'),

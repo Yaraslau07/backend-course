@@ -82,9 +82,10 @@ A running list of what's still outstanding. Check it before assuming something i
 - **Before the bootstrap there is no `user` role,** so an activation assigns nothing; the bootstrap then gives `user` to every active user without roles.
 
 ## Authentication
-- **Sessions are revocable per user, not per token (D83):** no token is stored, so one refresh token can't be revoked on its own, and reuse after rotation isn't detected. Bumping `users.session_version` ends every session of that user at once; an email change does this. Blocking or deleting the user also ends them, through the status check. Logout still only clears the cookies of the device that calls it.
+- **Sessions are revocable per user, not per token (D83):** no token is stored, so one refresh token can't be revoked on its own, and reuse after rotation isn't detected. Bumping `users.session_version` ends every session of that user at once; an email change and a block do this (D87), so an unblock doesn't bring old tokens back. Deleting the user ends them through the status check. Logout still only clears the cookies of the device that calls it.
 - **Tokens without `sv`** (signed before issue #27) read as version 0, so the deploy signs no one out. Once 30 days (the refresh lifetime) have passed since the deploy, the claim could be made required.
-- **Nothing else bumps the session version yet.** A future password change should bump it too.
+- **Only an email change and a block bump the session version.** A future password change should bump it too.
+- **A refresh that races an email-change confirm** can answer last with cookies at the old version, signing the confirming client out (D87). It fails closed; the client signs in again.
 - **Key rotation:** `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` are single keys. Changing one signs everyone out of that kind of token; there is no key ring like the user-list cursor has.
 
 ## Email challenges
@@ -105,6 +106,8 @@ A running list of what's still outstanding. Check it before assuming something i
 
 ## Final audit (C20)
 - `npm audit --omit=dev` reports three moderate findings in typeorm's nested `glob`/`minimatch` (D80). Our own glob patterns are the only input; CI fails at `high`.
+- `cross-spawn` is overridden to 7.1.2 (D88) for a critical, Windows-only advisory. Drop the override once typeorm's dependency range resolves to a fixed version.
+- `fast-xml-parser` 5.12.0 has a moderate advisory (GHSA-7cfw-w2rf-f3jc: quadratic time in `XMLValidator`'s attribute scan). XML conversion validates user input with it, inside a worker bounded by the 30 s timeout (D67). 5.12.1 fixes it and is past the two-week buffer; upgrading it is a separate change.
 - XML text is trimmed on read, and a header-only CSV doesn't round-trip through XML (D70, D80).
 
 ## Testing

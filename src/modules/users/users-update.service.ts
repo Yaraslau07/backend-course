@@ -94,6 +94,10 @@ export class UsersUpdateService {
         const statusChanged =
           input.status !== undefined && input.status !== row.status;
         if (statusChanged) add('status', input.status);
+        // A block ends every session for good: without the bump, tokens from before the block
+        // (a stolen 30-day refresh included) would work again after an unblock (D83, D87).
+        if (statusChanged && input.status === 'blocked')
+          sets.push('session_version = session_version + 1');
         if (!sets.length) return this.view(row);
         const [[updated]] = await manager.query<[ProfileRow[], number]>(
           `UPDATE users SET ${sets.join(', ')}, updated_at = clock_timestamp() WHERE id = $1 RETURNING ${FIELDS}`,
@@ -178,10 +182,11 @@ export class UsersUpdateService {
         };
       },
     );
-    const accepted = await this.deliver(outcome);
+    // The warning goes out once the challenge is committed, whether or not its own mail gets
+    // through: a challenge kept after an SMTP failure can still be resent and confirmed (D87).
     if (outcome.ok)
       void this.notify(outcome.value.current, 'email_change_requested');
-    return accepted;
+    return this.deliver(outcome);
   }
 
   async resendEmail(

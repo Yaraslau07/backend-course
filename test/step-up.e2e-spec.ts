@@ -278,6 +278,27 @@ describe('an email change revokes other sessions (issue #27, D83)', () => {
   });
 });
 
+describe('a block ends sessions for good (D87)', () => {
+  it('a refresh token from before a block does not work after the unblock', async () => {
+    const actor = await member();
+    const admin = await actorWithRoles(app, ['admin']);
+    const before = app.get(TokenService).issuePair(actor.id, 0);
+    const patch = (status: string) =>
+      app.inject({
+        method: 'PATCH',
+        url: `/users/${actor.id}`,
+        cookies: admin.cookies,
+        payload: { status },
+        remoteAddress: ip(),
+      });
+    expect((await patch('blocked')).statusCode).toBe(200);
+    expect((await patch('active')).statusCode).toBe(200);
+    expect(await sessionVersion(actor.id)).toBe(1);
+    expect((await refresh(before.refresh)).statusCode).toBe(401);
+    expect((await profile(actor, before.access)).statusCode).toBe(401);
+  });
+});
+
 describe('secrets mailed to the old address die with it (issue #27 review)', () => {
   it('an open login challenge sent to the old address no longer signs in after the change', async () => {
     const other = await createTestApp({

@@ -76,9 +76,21 @@ export class StepUpAuth {
       throw error;
     }
     if (matches && hash !== null) {
-      // Released exactly once. Outside the try on purpose: a second release after a failed one
-      // would drop another attempt's counted hit. If this release fails, the slot stays used.
-      await this.limiter.release(POLICY, key);
+      // Released exactly once (a second release could drop another attempt's counted hit). A
+      // failed release doesn't fail a right password: the slot just stays used (D86, D87).
+      try {
+        await this.limiter.release(POLICY, key);
+      } catch (error) {
+        this.logger.warn(
+          {
+            event: 'step_up',
+            operation,
+            result: 'release_failed',
+            error: error instanceof Error ? error.name : 'unknown',
+          },
+          'step-up slot not released',
+        );
+      }
       this.event(operation, userId, 'success');
       return hash;
     }

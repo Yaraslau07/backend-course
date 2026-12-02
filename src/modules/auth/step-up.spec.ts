@@ -151,13 +151,16 @@ describe('StepUpAuth.verify()', () => {
     expect(s.limiter.release).toHaveBeenCalledWith('reauth_failures', [USER]);
   });
 
-  it('releases exactly once: a failed release after a right password is not retried', async () => {
+  it('releases exactly once, and a failed release does not fail a right password', async () => {
     const s = setup();
-    const blip = new Error('database blip');
-    s.limiter.release.mockRejectedValueOnce(blip);
+    s.limiter.release.mockRejectedValueOnce(new Error('database blip'));
 
-    await expect(s.stepUp.verify(USER, 'secret 1', 'op')).rejects.toBe(blip);
+    await expect(s.stepUp.verify(USER, 'secret 1', 'op')).resolves.toBe(HASH);
     expect(s.limiter.release).toHaveBeenCalledTimes(1);
+    expect((warn.mock.calls as unknown[][])[0][0]).toMatchObject({
+      event: 'step_up',
+      result: 'release_failed',
+    });
   });
 
   it('logs no user id for deletion operations (spec 1.6 §1.5)', async () => {

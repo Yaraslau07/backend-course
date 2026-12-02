@@ -658,3 +658,26 @@ The admin `DELETE /users/{id}` keeps its contract: it already needs `users@delet
 **Not changed:**
 - A login or refresh that reads the version just before an email change commits signs a pair with the old version; that session ends on its next request. It fails closed.
 - The password is checked before the in-transaction refusals (existing job, cooldown, quota), so such a request still costs one argon2 run. Those checks need the transaction and its locks, and argon2 must not run under them (D40, D84).
+
+## D87: Second review round on PR #28 (2026-12-02, amends D83, D85, D86)
+
+The re-run of `/code-review medium main...HEAD` found one issue that predates the PR and six nits; `/security-review` again found nothing at the reporting bar.
+
+**Fixed:**
+- **A block bumps the session version** (amends D83). Blocking ended sessions only through the status check, so an unblock brought back every token from before the block, a stolen 30-day refresh token included. The status `UPDATE` to `blocked` now also runs `session_version = session_version + 1`. Unblocking doesn't bump; the user signs in again. This predates the PR, but the session version made it a one-line fix.
+- **The "change requested" warning doesn't depend on the challenge mail** (amends D85). It was sent only after the challenge mail went through, but a challenge kept after an SMTP failure (503) can be resent and confirmed later, and resend sends no warning. It now goes out once the challenge is committed, whatever its own delivery does; a refused start (cooldown, quota, conflict) still sends none.
+- **A failed release doesn't fail a right password** (amends D86). The success-path `release()` is caught and logged (`step_up`, `release_failed`); the slot stays used, which only makes the limit stricter.
+
+**Documented, not changed:**
+- **Refresh racing an email-change confirm.** A refresh that read the version just before the confirm committed can answer after it and set cookies at the old version, which are revoked at once: the confirming client is signed out and signs in again. It fails closed, like the login race in D86. Locking the row in refresh would serialize every refresh behind writes to the user for a rare, harmless race.
+- **`replaced` also marks challenges ended by an email change.** The open `login` and `deletion` challenges consumed at confirm (D86) get `replaced`, though no newer challenge of their kind exists. Every refusal they produce (`400 invalid_challenge`) is the right one, and a dedicated value would need a rebuild of the `challenge_consumed_reason` enum. `docs/invariants.md` lists the reuse.
+
+**Left as they are:** the PATCH audit interceptor still names an attempted `email` field (D85: refused attempts stay visible); the test helper `accessFor()` signs at version 0, which is right for the fresh users it serves.
+
+## D88: cross-spawn overridden to 7.1.2 before its two-week buffer (2026-12-02, exception to D36)
+
+On 2026-11-28 a critical advisory (GHSA-ghv9-86vm-4v8m / CVE-2026-137199: command injection when spawning Windows batch files) hit `cross-spawn` ≤ 7.0.6, which typeorm pulls in through `glob → foreground-child`. Both `npm audit --audit-level=high` and the Trivy image scan fail on it, for `main` as much as for any branch.
+
+It isn't reachable here: the image is Linux, and glob uses `foreground-child` only in its CLI, which the app never runs. The fixed releases (7.1.0–7.1.2) were four days old, short of the two-week buffer D36 keeps against a compromised or broken release. The author chose to take the fix now rather than allow-list the advisory until the buffer passes: `package.json` has `"overrides": { "cross-spawn": "7.1.2" }`. 7.1.2 has the same three dependencies as 7.0.6 and no install script for registry installs. The override can go once typeorm's own range resolves to a fixed version.
+
+The rule stays: a security fix may skip the buffer only when the advisory fails CI, with a decision entry like this one.

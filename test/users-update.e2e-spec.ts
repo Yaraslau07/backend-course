@@ -9,6 +9,7 @@ import { DataSource } from 'typeorm';
 
 import type { AppConfig } from '@/core/config/config.types';
 import { RateLimiter } from '@/core/rate-limit/rate-limiter.service';
+import { TokenService } from '@/modules/auth/tokens/token.service';
 import type { SafeProfile } from '@/modules/users/safe-profile';
 import { USER_STATUSES } from '@/modules/users/users.types';
 import {
@@ -62,6 +63,13 @@ afterAll(async () => {
 });
 
 const email = () => `update-${randomUUID()}@example.com`;
+async function sessionVersion(userId: string): Promise<number> {
+  const [row] = await db.query<{ session_version: number }[]>(
+    `SELECT session_version FROM users WHERE id = $1`,
+    [userId],
+  );
+  return row.session_version;
+}
 async function call(
   method: 'PATCH' | 'POST' | 'PUT' | 'DELETE' | 'GET',
   path: string,
@@ -282,7 +290,20 @@ describe('profile PATCH (spec 1.5)', () => {
     expect(
       (await patch(admin, actor.id, { status: 'active' })).statusCode,
     ).toBe(200);
+    // The block bumped the session version: a token from before it stays dead after the unblock,
+    // and the user signs in again (D87).
     expect((await call('GET', `/users/${actor.id}`, actor)).statusCode).toBe(
+      401,
+    );
+    const fresh: Actor = {
+      ...actor,
+      cookies: {
+        access_token: app
+          .get(TokenService)
+          .issuePair(actor.id, await sessionVersion(actor.id)).access,
+      },
+    };
+    expect((await call('GET', `/users/${actor.id}`, fresh)).statusCode).toBe(
       200,
     );
   });

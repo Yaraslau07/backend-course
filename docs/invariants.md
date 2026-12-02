@@ -15,7 +15,7 @@ Rules that span several lessons. Every feature must follow them. They are distil
 - Every token (access and refresh) is accepted only for an existing `active` user whose `session_version` equals the token's `sv`, checked against the DB on each request (D83).
 - Profile PATCH, photo replacement and clearing edit only `active`/`blocked` targets. PATCH takes `displayName` and, with `users@update_any` (even for self), `status`. **No one writes an email directly**, admins included: it changes only through the owner's password and a confirmed challenge (issue #27, D85). No-op normalized writes leave `updated_at` unchanged.
 - **Step-up (D84):** starting an email change or a deletion challenge needs the current password, checked by `StepUpAuth` before the transaction and re-checked under the user lock. A wrong one is `403 reauthentication_failed`; 5 failures per user in 15 minutes (`reauth_failures`, shared by both flows) give `429`.
-- **An email change revokes sessions (D83):** confirming it bumps `users.session_version` in the same savepoint, signs a new pair for the confirming client before commit, and sends a best-effort notice to the old address after commit (D85).
+- **An email change and a block revoke sessions (D83, D87):** confirming an email change bumps `users.session_version` in the same savepoint, signs a new pair for the confirming client before commit, and sends a best-effort notice to the old address after commit (D85). A status change to `blocked` bumps it too, so an unblock doesn't bring old tokens back.
 - Login gives one `401 invalid_credentials` for: unknown email, wrong password, any status other than `active`.
 - An access or refresh failure gives one `401 invalid_session`. The DB being down gives `503`, never `401`.
 - Only an `active` user counts as a holder of `rbac@manage`. No operation may leave zero such users; that is a `409`.
@@ -41,7 +41,7 @@ Shared semantics. Each scenario has **its own HMAC key**.
 - OTP attempts: 5. **The 5th attempt is still checked** and can succeed. A wrong 5th gives `400` and consumes the challenge as `attempts_exhausted`; the next request gives `429`. Magic links have no counter.
 - Resend: at most once per 60 s from `last_sent_at` (`429` with the remaining seconds). It replaces `secret_hash`, resets `attempts` and restarts the TTL; the old secret stops working.
 - One outstanding challenge per user per scenario (partial unique index). A new one consumes the old as `replaced`.
-- `consumed_reason`: `confirmed`, `replaced`, `attempts_exhausted`, `user_inactive`, `admin_override` (no longer produced since admin email writes were removed, D85; kept in the enum), `email_conflict`, `job_exists`.
+- `consumed_reason`: `confirmed`, `replaced`, `attempts_exhausted`, `user_inactive`, `admin_override` (no longer produced since admin email writes were removed, D85; kept in the enum), `email_conflict`, `job_exists`. `replaced` also marks the open `login` and `deletion` challenges an email change ends, since their secrets went to the old address (D86, D87).
 - All of this is `ChallengeEngine` (D38): the flow locks the user, the engine locks the challenge, refusals come back as an `Outcome` so counted attempts commit.
 - Mail goes through `MailService.sendChallenge()` (2 s limit). A failure is `MailUnavailableError` (a 503); flows catch it to add the safe fields below (D33).
 - Commit **before** SMTP. If SMTP fails after the commit, return `503` with `confirmationRequired`, `method`, the id and `retryAfterSeconds`, and keep the challenge. The secret is never in a response.
