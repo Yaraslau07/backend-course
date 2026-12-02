@@ -27,8 +27,9 @@ export class TokenService {
   constructor(private readonly config: ConfigService) {}
 
   /**
-   * Both tokens from one `iat`, or `503 service_unavailable` if either can't be signed: the caller
-   * sets cookies only after this returns, so a failure never sends half a pair.
+   * Both tokens from one `iat` and the user's current `sessionVersion` (`users.session_version`,
+   * D83), or `503 service_unavailable` if either can't be signed: the caller sets cookies only
+   * after this returns, so a failure never sends half a pair.
    */
   issuePair(userId: string, sessionVersion: number): TokenPair {
     const iat = nowSeconds();

@@ -11,6 +11,12 @@ import { classifyDbError } from '@/core/errors/db-errors';
 import { AuthCookies } from './auth-cookies';
 import { TokenService } from './tokens/token.service';
 
+/** What a token is checked against: the user's current status and session version. */
+export interface UserSession {
+  status: string;
+  session_version: number;
+}
+
 /** The user a request was authenticated as; set by the route guard, read by RBAC and handlers. */
 declare module 'fastify' {
   interface FastifyRequest {
@@ -34,8 +40,9 @@ export class AccessAuthenticator {
 
   /**
    * The user id, or `401 invalid_session` for a missing, invalid or expired token and for an
-   * absent or non-active user (one answer for all). If the user can't be read, `503
-   * authorization_unavailable` (spec 1.3), never a 401.
+   * absent or non-active user, and for a token from an older session version (issue #27, D83): one
+   * answer for all. If the user can't be read, `503 authorization_unavailable` (spec 1.3), never
+   * a 401.
    */
   async authenticate(
     request: FastifyRequest,
@@ -48,10 +55,10 @@ export class AccessAuthenticator {
     if (!checked.ok) this.refuse(checked.failure);
     const userId = checked.claims.sub;
 
-    let rows: { status: string }[];
+    let rows: UserSession[];
     try {
-      rows = await this.db.query<{ status: string }[]>(
-        `SELECT id, status FROM users WHERE id = $1`,
+      rows = await this.db.query<UserSession[]>(
+        `SELECT id, status, session_version FROM users WHERE id = $1`,
         [userId],
       );
     } catch (error) {
@@ -68,8 +75,10 @@ export class AccessAuthenticator {
       );
       throw new AppException('authorization_unavailable');
     }
-    if (rows[0]?.status !== 'active')
-      this.refuse('user_inactive', logsIds(operation) ? userId : undefined);
+    const ids = logsIds(operation) ? userId : undefined;
+    if (rows[0]?.status !== 'active') this.refuse('user_inactive', ids);
+    if (rows[0].session_version !== checked.claims.sv)
+      this.refuse('revoked', ids);
 
     request.authUserId = userId;
     return userId;

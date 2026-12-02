@@ -28,7 +28,12 @@ import {
   lockRbacPolicy,
 } from '@/modules/rbac/rbac-invariant';
 
-import { idempotencyKey, newTombstone, receiptJobId } from './deletion-input';
+import {
+  deletionChallengeInput,
+  idempotencyKey,
+  newTombstone,
+  receiptJobId,
+} from './deletion-input';
 import { challengeInput } from './update-input';
 import { sameUserId, uuidOrNull } from './user-ids';
 import { validateUserId } from './user-list-query';
@@ -102,13 +107,22 @@ export class UsersDeletionService implements OnModuleInit {
 
   /* ---------- self challenge (§1.3.1) ---------- */
 
+  /**
+   * Spec 1.6 §1.3.1, with the current password first (issue #27, D84): owner, body, password, then
+   * the transaction. Resend and confirm need no password: the challenge itself was authorized here.
+   */
   async startChallenge(
     actor: string,
     target: string,
-    raw?: unknown,
+    raw: unknown,
   ): Promise<Record<string, unknown>> {
-    void [raw, this.stepUp];
     this.self(actor, target, 'UsersDeletion.challenge');
+    const password = deletionChallengeInput(raw);
+    const verified = await this.stepUp.verify(
+      actor,
+      password,
+      'UsersDeletion.challenge',
+    );
     const outcome = await this.db.transaction(
       async (manager): Promise<Outcome<Delivery>> => {
         const row = await this.lockUser(manager, actor);
@@ -119,6 +133,8 @@ export class UsersDeletionService implements OnModuleInit {
         );
         await this.refuseIfJob(manager, row.id);
         if (row.status !== 'active') return this.inactive(manager, row.id);
+        // Under the user lock: the password checked before the transaction is still current.
+        await this.stepUp.assertCurrent(manager, row.id, verified);
         const issued = await this.challenges.issue(manager, 'deletion', {
           userId: row.id,
           method: this.config.get('DELETION_CONFIRMATION_METHOD'),

@@ -30,6 +30,8 @@ interface LockedUser {
   id: string;
   email: string;
   status: string;
+  /** Signed into both tokens, so an email change can revoke them (D83). */
+  session_version: number;
 }
 
 const refusal = (code: 'invalid_credentials', reason: string) => ({
@@ -102,9 +104,10 @@ export class LoginService implements OnModuleInit {
   private async attempt(dto: LoginDto): Promise<LoginResult> {
     const [user] = await this.db.query<
       (LockedUser & { password_hash: string | null })[]
-    >(`SELECT id, email, status, password_hash FROM users WHERE email = $1`, [
-      dto.email,
-    ]);
+    >(
+      `SELECT id, email, status, session_version, password_hash FROM users WHERE email = $1`,
+      [dto.email],
+    );
     // One verify per attempt, always: a deleted user has no hash and is checked like an unknown one.
     const matches = await this.hasher.verify(
       user?.password_hash ?? this.dummyHash,
@@ -117,7 +120,7 @@ export class LoginService implements OnModuleInit {
     if (user.status !== 'active') this.refuseLogin('user_inactive', user.id);
 
     if (!this.config.get('LOGIN_EMAIL_CONFIRMATION_ENABLED')) {
-      const pair = this.tokens.issuePair(user.id, 0);
+      const pair = this.tokens.issuePair(user.id, user.session_version);
       this.event('login', 'success', { userId: user.id });
       return { kind: 'session', pair };
     }
@@ -149,7 +152,7 @@ export class LoginService implements OnModuleInit {
         if (!checked.ok) return checked;
         // Signed before the claim and the commit: if signing fails, the transaction rolls back and
         // the same code can be tried again (spec 1.2 §1.3.2).
-        const pair = this.tokens.issuePair(userId, 0);
+        const pair = this.tokens.issuePair(userId, user!.session_version);
         if (
           !(await this.challenges.claim(
             manager,
@@ -295,7 +298,7 @@ export class LoginService implements OnModuleInit {
     userId: string,
   ): Promise<LockedUser | undefined> {
     const rows = await manager.query<LockedUser[]>(
-      `SELECT id, email, status FROM users WHERE id = $1 FOR UPDATE`,
+      `SELECT id, email, status, session_version FROM users WHERE id = $1 FOR UPDATE`,
       [userId],
     );
     return rows[0];

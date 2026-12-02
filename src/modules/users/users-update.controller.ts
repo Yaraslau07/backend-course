@@ -8,6 +8,7 @@ import {
   Post,
   Put,
   Req,
+  Res,
   UseInterceptors,
 } from '@nestjs/common';
 import {
@@ -19,11 +20,12 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import type { FastifyRequest } from 'fastify';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import { CurrentUserId } from '@/core/authorization/current-user';
 import { RequirePermission } from '@/core/authorization/route-access';
 import { AppException } from '@/core/errors/app.exception';
 import { RateLimit } from '@/core/rate-limit/rate-limit.decorator';
+import { AuthCookies } from '@/modules/auth/auth-cookies';
 import { UsersUpdateService } from './users-update.service';
 import { PHOTO_MAX_BYTES, type PhotoInput } from './photo-normalizer';
 import { SafeProfileDto } from './dto/safe-profile.dto';
@@ -67,7 +69,8 @@ export async function readPhotoMultipart(
 @ApiResponse({ status: 401, description: 'Invalid session' })
 @ApiResponse({
   status: 403,
-  description: 'Permission, ownership or CSRF denied',
+  description:
+    'Permission, ownership or CSRF denied, or a wrong current password (reauthentication_failed)',
 })
 @ApiResponse({ status: 404, description: 'Target not found after permissions' })
 @ApiResponse({
@@ -79,22 +82,25 @@ export async function readPhotoMultipart(
 @Controller('users/:userId')
 @UseInterceptors(UsersUpdateAuditInterceptor)
 export class UsersUpdateController {
-  constructor(private readonly users: UsersUpdateService) {}
+  constructor(
+    private readonly users: UsersUpdateService,
+    private readonly cookies: AuthCookies,
+  ) {}
   @Patch()
   @RequirePermission('users', 'update')
   @RateLimit('user_update')
   @ApiOperation({
-    summary: 'Patch allowed profile fields; email/status require update_any',
+    summary:
+      "Patch displayName, or status with update_any. No email: it changes only through the owner's confirmed email change (#27)",
   })
   @ApiBody({
     schema: {
       type: 'object',
       minProperties: 1,
-      maxProperties: 3,
+      maxProperties: 2,
       additionalProperties: false,
       properties: {
         displayName: { type: 'string', nullable: true },
-        email: { type: 'string', format: 'email' },
         status: { type: 'string', enum: ['active', 'blocked'] },
       },
     },
@@ -111,14 +117,18 @@ export class UsersUpdateController {
   @HttpCode(202)
   @RequirePermission('users', 'update')
   @ApiOperation({
-    summary: 'Start an email change to a new address (self only)',
+    summary:
+      'Start an email change to a new address (self only, current password required); the current address is warned',
   })
   @ApiBody({
     schema: {
       type: 'object',
-      required: ['newEmail'],
+      required: ['newEmail', 'password'],
       additionalProperties: false,
-      properties: { newEmail: { type: 'string', format: 'email' } },
+      properties: {
+        newEmail: { type: 'string', format: 'email' },
+        password: { type: 'string', format: 'password', maxLength: 128 },
+      },
     },
   })
   start(
@@ -151,7 +161,8 @@ export class UsersUpdateController {
   @HttpCode(200)
   @RequirePermission('users', 'update')
   @ApiOperation({
-    summary: 'Confirm an OTP or magic-link email change (self only)',
+    summary:
+      'Confirm an email change (self only). Revokes every other session and sets a new cookie pair; the old address is notified',
   })
   @ApiBody({
     schema: {
@@ -175,14 +186,21 @@ export class UsersUpdateController {
     },
   })
   @ApiOkResponse({ type: SafeProfileDto })
-  confirm(
+  async confirm(
     @CurrentUserId() actor: string,
     @Param('userId') target: string,
     @Body() body: unknown,
+    @Res({ passthrough: true }) reply: FastifyReply,
   ) {
-    return this.users
-      .confirmEmail(actor, target, body)
-      .then((result) => result.profile);
+    const { profile, pair } = await this.users.confirmEmail(
+      actor,
+      target,
+      body,
+    );
+    // The change bumped the session version, so the cookie this request came with no longer
+    // works: replace both, the way login does (D83). Signed before commit, set after.
+    this.cookies.set(reply, pair);
+    return profile;
   }
   @Put('photo')
   @RequirePermission('users', 'update')

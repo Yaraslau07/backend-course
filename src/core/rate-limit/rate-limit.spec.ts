@@ -42,6 +42,7 @@ describe('RATE_LIMIT_POLICIES', () => {
       user_update: [30, 3600, 'user'],
       email_change_emails: [5, 3600, 'custom'],
       deletion_challenge_emails: [5, 3600, 'custom'],
+      reauth_failures: [5, 900, 'custom'],
       deletion_status_ip: [60, 60, 'ip'],
       users_list_user: [60, 60, 'user'],
       users_list_ip: [120, 60, 'ip'],
@@ -49,9 +50,9 @@ describe('RATE_LIMIT_POLICIES', () => {
     });
   });
 
-  it('cites the spec section of every policy', () => {
+  it('cites the spec section, or the decision agreed outside the specs, of every policy', () => {
     for (const policy of Object.values(RATE_LIMIT_POLICIES)) {
-      expect(policy.spec).toMatch(/^\d\.\d §1\.\d/);
+      expect(policy.spec).toMatch(/^(\d\.\d §1\.\d|D\d+ )/);
     }
   });
 

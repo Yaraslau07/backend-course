@@ -13,6 +13,7 @@ import {
   type RenderedMail,
   renderChallengeMail,
   type AccountNotice,
+  renderNoticeMail,
 } from './templates';
 
 /** The whole send (connect, greeting, transfer) must finish within this, or it is a 503 (D33). */
@@ -88,8 +89,9 @@ export class MailService implements OnModuleInit {
     );
   }
 
-  sendNotice(to: string, notice: AccountNotice): Promise<void> {
-    throw new Error(`not implemented: ${to.length} ${notice}`);
+  /** An account notice (D85). Throws MailUnavailableError like any send; callers decide. */
+  async sendNotice(to: string, notice: AccountNotice): Promise<void> {
+    await this.send(to, renderNoticeMail(notice, new Date()));
   }
 
   async send(to: string, mail: RenderedMail): Promise<void> {

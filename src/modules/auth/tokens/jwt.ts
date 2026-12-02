@@ -15,7 +15,11 @@ export type JwtFailure =
   | 'claims'
   | 'token_use';
 
-/** Exactly the claims of spec 1.2 §1.3.3: no `jti`, roles, email or other personal data. */
+/**
+ * The claims of spec 1.2 §1.3.3 (no `jti`, roles, email or other personal data), plus `sv`: the
+ * user's session version when the token was signed. Bumping the version in the database revokes
+ * every earlier token of that user without storing any token (issue #27, D83).
+ */
 export interface JwtClaims {
   sub: string;
   iss: string;
@@ -25,6 +29,9 @@ export interface JwtClaims {
   token_use: TokenUse;
   sv: number;
 }
+
+/** `users.session_version` is a Postgres `integer`. */
+const MAX_SESSION_VERSION = 2 ** 31 - 1;
 
 export interface JwtExpectations {
   issuer: string;
@@ -128,6 +135,9 @@ export function verifyJwt(
   if (!isObject(claims)) return fail('malformed');
 
   const { sub, iss, aud, iat, exp } = claims;
+  // A token signed before the claim existed reads as version 0: it stays valid until the user's
+  // first bump, which then revokes it like any other (D83).
+  const sv = claims.sv === undefined ? 0 : claims.sv;
   if (
     typeof sub !== 'string' ||
     !UUID.test(sub) ||
@@ -136,7 +146,9 @@ export function verifyJwt(
     !isTime(iat) ||
     !isTime(exp) ||
     exp <= iat ||
-    iat > expected.now + CLOCK_TOLERANCE_SECONDS
+    iat > expected.now + CLOCK_TOLERANCE_SECONDS ||
+    !isTime(sv) ||
+    sv > MAX_SESSION_VERSION
   ) {
     return fail('claims');
   }
@@ -145,6 +157,6 @@ export function verifyJwt(
 
   return {
     ok: true,
-    claims: { sub, iss, aud, iat, exp, token_use: expected.use, sv: 0 },
+    claims: { sub, iss, aud, iat, exp, token_use: expected.use, sv },
   };
 }
