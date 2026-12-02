@@ -9,7 +9,8 @@ import {
   ChallengeRejected,
 } from '@/modules/challenges/challenge-engine.service';
 import { ObjectStorage } from '@/modules/storage/object-storage';
-import { MailService } from '@/core/mail/mail.service';
+import { MailService, MailUnavailableError } from '@/core/mail/mail.service';
+import { Logger } from '@nestjs/common';
 import { StepUpAuth } from '@/modules/auth/step-up';
 import { TokenService } from '@/modules/auth/tokens/token.service';
 import { UsersUpdateService } from './users-update.service';
@@ -442,6 +443,53 @@ describe('step-up and notices for email change (issue #27)', () => {
       s.transaction.mock.invocationCallOrder[0],
     );
   });
+  it('ends secrets mailed to the old address: open login and deletion challenges, inside the savepoint', async () => {
+    const s = setup();
+    await confirm(s);
+    for (const scenario of ['login', 'deletion'])
+      expect(s.challenges.consumeOutstanding).toHaveBeenCalledWith(
+        expect.anything(),
+        scenario,
+        actor,
+        'replaced',
+      );
+    const consumed = s.challenges.consumeOutstanding.mock.invocationCallOrder;
+    const released = s.sql.mock.calls.findIndex(
+      ([text]) => text === 'RELEASE SAVEPOINT email_update',
+    );
+    expect(Math.max(...consumed)).toBeLessThan(
+      s.sql.mock.invocationCallOrder[released],
+    );
+  });
+  it('answers without waiting for the notice', async () => {
+    for (const flow of ['start', 'confirm'] as const) {
+      const s = setup();
+      s.mail.sendNotice.mockReturnValue(new Promise(() => undefined));
+      await expect(
+        flow === 'start' ? start(s) : confirm(s),
+      ).resolves.toBeDefined();
+      expect(s.mail.sendNotice).toHaveBeenCalled();
+    }
+  });
+  it('logs the safe mail failure reason of a lost notice, never the address', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const s = setup();
+    s.mail.sendNotice.mockRejectedValue(
+      new MailUnavailableError('ECONNECTION'),
+    );
+    await confirm(s);
+    await new Promise((resolve) => setImmediate(resolve));
+    const entry = (warn.mock.calls as unknown[][]).find(
+      ([fields]) =>
+        (fields as { event?: string }).event === 'email_change_notice',
+    )?.[0];
+    expect(entry).toMatchObject({
+      result: 'unavailable',
+      reason: 'ECONNECTION',
+    });
+    expect(JSON.stringify(entry)).not.toContain(row.email);
+    warn.mockRestore();
+  });
   it('still answers the change when the notice cannot be sent', async () => {
     const s = setup();
     s.mail.sendNotice.mockRejectedValue(
@@ -471,6 +519,12 @@ describe('step-up and notices for email change (issue #27)', () => {
     await expect(confirm(s)).rejects.toMatchObject({ code: 'email_taken' });
     expect(s.tokens.issuePair).not.toHaveBeenCalled();
     expect(s.mail.sendNotice).not.toHaveBeenCalled();
+    expect(s.challenges.consumeOutstanding).not.toHaveBeenCalledWith(
+      expect.anything(),
+      'login',
+      actor,
+      'replaced',
+    );
   });
 });
 

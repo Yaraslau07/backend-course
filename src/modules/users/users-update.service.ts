@@ -22,7 +22,7 @@ import {
   ObjectStorage,
   STORAGE_ADOPTION_LOCK,
 } from '@/modules/storage/object-storage';
-import { MailService } from '@/core/mail/mail.service';
+import { MailService, MailUnavailableError } from '@/core/mail/mail.service';
 import { StepUpAuth } from '@/modules/auth/step-up';
 import {
   TokenService,
@@ -180,7 +180,7 @@ export class UsersUpdateService {
     );
     const accepted = await this.deliver(outcome);
     if (outcome.ok)
-      await this.notify(outcome.value.current, 'email_change_requested');
+      void this.notify(outcome.value.current, 'email_change_requested');
     return accepted;
   }
 
@@ -264,6 +264,16 @@ export class UsersUpdateService {
             `UPDATE users SET email = $2, session_version = session_version + 1, updated_at = clock_timestamp() WHERE id = $1 RETURNING ${FIELDS}, session_version`,
             [actor, checked.value.newEmail],
           );
+          // Secrets already mailed to the old address must die with it: an open login challenge
+          // would otherwise sign in whoever holds the old mailbox, at the new session version.
+          // Inside the savepoint, so an email_conflict rolls this back too.
+          for (const scenario of ['login', 'deletion'] as const)
+            await this.challenges.consumeOutstanding(
+              manager,
+              scenario,
+              actor,
+              'replaced',
+            );
           // Before commit: a signing failure (503) rolls the change back and the code stays usable.
           const pair = this.tokens.issuePair(actor, updated.session_version);
           await manager.query('RELEASE SAVEPOINT email_update');
@@ -303,7 +313,7 @@ export class UsersUpdateService {
       'email confirmation finished',
     );
     if (!outcome.ok) throw outcome.error;
-    await this.notify(outcome.value.previous, 'email_changed');
+    void this.notify(outcome.value.previous, 'email_changed');
     return { profile: outcome.value.profile, pair: outcome.value.pair };
   }
 
@@ -387,9 +397,10 @@ export class UsersUpdateService {
     );
   }
   /**
-   * Best effort (D85): the request already succeeded, so a mail failure is logged and swallowed.
-   * Answering 503 would make the client retry a change that is done or a challenge that was sent.
-   * The log carries the template and result, never the address.
+   * Best effort (D85), and not awaited: the request already succeeded, so the response (with the
+   * new cookies, on confirm) must not wait up to the mail timeout. A failure is logged and
+   * swallowed; it never rejects. The log carries the notice and the safe failure reason (D34),
+   * never the address.
    */
   private async notify(
     to: string,
@@ -403,7 +414,8 @@ export class UsersUpdateService {
           event: 'email_change_notice',
           notice,
           result: 'unavailable',
-          error: error instanceof Error ? error.name : 'unknown',
+          reason:
+            error instanceof MailUnavailableError ? error.reason : 'unknown',
         },
         'old-address notice not sent',
       );

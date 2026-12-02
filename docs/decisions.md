@@ -644,3 +644,17 @@ The admin `DELETE /users/{id}` keeps its contract: it already needs `users@delet
   - `email_changed` after the confirm commits, saying other sessions were signed out.
   
   Neither holds a link, a code or the new address (whoever reads the old mailbox learns nothing useful), and both state the time in UTC. A send failure is logged (`email_change_notice`, `unavailable`, never the address) and the request still succeeds: answering 503 after the change committed would make a client retry a done change. Resend sends no second warning.
+
+## D86: PR #28 review fixes (2026-12-02, amends D84, D85)
+
+`/code-review medium main...HEAD` on PR #28 raised two important findings and four nits; `/security-review` found nothing at the reporting bar.
+
+**Fixed:**
+- **Secrets mailed to the old address die with it.** Confirming an email change bumped the session version but left the user's open `login` and `deletion` challenges alone, and those were mailed to the old address. With login confirmation on, whoever held the old mailbox could still use a pending login code or link and get a fresh pair at the new version. The confirm now consumes both as `replaced` in the same savepoint (an `email_conflict` rolls that back too), so they answer `400 invalid_challenge`.
+- **Notices are not awaited** (amends D85). The response, which carries the new cookies on confirm, waited for SMTP up to the mail timeout while the old cookie was already revoked. `notify()` now runs without `await`; it catches its own failures and never rejects.
+- **The step-up slot is released exactly once** (amends D84). A failed release after a right password was retried in the `catch`, and a second release could drop another attempt's counted hit. The release now sits outside the `try`; if it fails, the slot stays used.
+- **A lost notice logs the mail failure reason** (`MailUnavailableError.reason`, the safe category of D34), not `error.name`, which was always `Error`.
+
+**Not changed:**
+- A login or refresh that reads the version just before an email change commits signs a pair with the old version; that session ends on its next request. It fails closed.
+- The password is checked before the in-transaction refusals (existing job, cooldown, quota), so such a request still costs one argon2 run. Those checks need the transaction and its locks, and argon2 must not run under them (D40, D84).

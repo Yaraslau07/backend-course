@@ -278,6 +278,69 @@ describe('an email change revokes other sessions (issue #27, D83)', () => {
   });
 });
 
+describe('secrets mailed to the old address die with it (issue #27 review)', () => {
+  it('an open login challenge sent to the old address no longer signs in after the change', async () => {
+    const other = await createTestApp({
+      logs,
+      env: { LOGIN_EMAIL_CONFIRMATION_ENABLED: 'true' },
+    });
+    try {
+      const actor = await actorWithRoles(other.app, ['user']);
+      sensitive.push(actor.email);
+      const login = await other.app.inject({
+        method: 'POST',
+        url: '/auth/login',
+        payload: { email: actor.email, password: PASSWORD },
+        remoteAddress: ip(),
+      });
+      expect(login.statusCode).toBe(202);
+      const { attemptId } = login.json<{ attemptId: string }>();
+      const loginCode = codeFrom((await waitForMail(actor.email)).text);
+      sensitive.push(loginCode);
+
+      const next = address();
+      const started = await other.app.inject({
+        method: 'POST',
+        url: `/users/${actor.id}/email-change`,
+        cookies: actor.cookies,
+        payload: { newEmail: next, password: PASSWORD },
+        remoteAddress: ip(),
+      });
+      expect(started.statusCode).toBe(202);
+      const code = codeFrom((await waitForMail(next)).text);
+      sensitive.push(code);
+      const confirmed = await other.app.inject({
+        method: 'POST',
+        url: `/users/${actor.id}/email-change/confirm`,
+        cookies: actor.cookies,
+        payload: {
+          challengeId: started.json<{ challengeId: string }>().challengeId,
+          code,
+        },
+        remoteAddress: ip(),
+      });
+      expect(confirmed.statusCode).toBe(200);
+
+      const stale = await other.app.inject({
+        method: 'POST',
+        url: '/auth/login/confirm',
+        payload: { attemptId, code: loginCode },
+        remoteAddress: ip(),
+      });
+      expect(stale.statusCode).toBe(400);
+      expect(stale.json()).toMatchObject({ code: 'invalid_challenge' });
+      expect(stale.headers['set-cookie']).toBeUndefined();
+      const [row] = await db.query<{ consumed_reason: string }[]>(
+        `SELECT consumed_reason FROM login_challenges WHERE id = $1`,
+        [attemptId],
+      );
+      expect(row.consumed_reason).toBe('replaced');
+    } finally {
+      await other.app.close();
+    }
+  });
+});
+
 describe('the old address is told (issue #27, D85)', () => {
   it('gets a warning when a change is requested and a notice when it is done, without the new address', async () => {
     const actor = await member();
@@ -306,14 +369,17 @@ describe('the old address is told (issue #27, D85)', () => {
     const res = await confirmEmail(actor, actor.cookies, attempt);
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ email: attempt.next });
-    expect(
+    // The notice isn't awaited by the response, so its failure is logged a moment later.
+    const logged = () =>
       logs
         .lines()
         .some(
           (entry) =>
             entry.event === 'email_change_notice' &&
             entry.result === 'unavailable',
-        ),
-    ).toBe(true);
+        );
+    for (let n = 0; n < 50 && !logged(); n++)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(logged()).toBe(true);
   });
 });

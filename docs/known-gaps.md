@@ -89,7 +89,7 @@ A running list of what's still outstanding. Check it before assuming something i
 
 ## Email challenges
 - **Step-up only at the start (D84):** the password is asked when an email change or a deletion challenge starts. Resend and confirm rely on that, plus the mailed secret and the session; a deletion replay (`@Replay`) needs neither.
-- **Old-address notices are best effort (D85):** they are sent after commit, and a mail failure is only logged (`email_change_notice`, `unavailable`). An SMTP outage at that moment loses the notice; there is no outbox.
+- **Old-address notices are best effort (D85, D86):** they are sent after commit without delaying the response, and a mail failure is only logged (`email_change_notice`, `unavailable`, with the mail failure reason). An SMTP outage at that moment loses the notice; there is no outbox.
 - **No admin path to change an email (D85):** a user who lost their mailbox can't be moved to a new address through the API. Doing it in SQL must also bump `session_version` and consume the user's open `email_change` challenges.
 - `resend_cooldown` is a 429 like the spec says; email change and deletion reserve their five-emails/hour quotas in the challenge transaction.
 

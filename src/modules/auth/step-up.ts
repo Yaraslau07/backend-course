@@ -61,6 +61,7 @@ export class StepUpAuth {
       });
     }
     let hash: string | null;
+    let matches: boolean;
     try {
       const [row] = await this.db.query<{ password_hash: string | null }[]>(
         `SELECT password_hash FROM users WHERE id = $1`,
@@ -68,15 +69,18 @@ export class StepUpAuth {
       );
       hash = row?.password_hash ?? null;
       // The guard only lets an active user this far, and only a deleted one has no hash.
-      if (hash !== null && (await this.hasher.verify(hash, password))) {
-        await this.limiter.release(POLICY, key);
-        this.event(operation, userId, 'success');
-        return hash;
-      }
+      matches = hash !== null && (await this.hasher.verify(hash, password));
     } catch (error) {
       // Undecided (an outage, a bug): the attempt doesn't count against the user.
       await this.limiter.release(POLICY, key);
       throw error;
+    }
+    if (matches && hash !== null) {
+      // Released exactly once. Outside the try on purpose: a second release after a failed one
+      // would drop another attempt's counted hit. If this release fails, the slot stays used.
+      await this.limiter.release(POLICY, key);
+      this.event(operation, userId, 'success');
+      return hash;
     }
     this.event(operation, userId, 'failure');
     throw new AppException('reauthentication_failed');
