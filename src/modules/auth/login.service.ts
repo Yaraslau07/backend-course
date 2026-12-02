@@ -160,13 +160,6 @@ export class LoginService implements OnModuleInit {
           userEligible: user?.status === 'active',
         });
         if (!checked.ok) return checked;
-        // Signed before the claim and the commit: if signing fails, the transaction rolls back and
-        // the same code can be tried again (spec 1.2 §1.3.2).
-        const pair = this.tokens.issuePair(
-          userId,
-          user!.session_version,
-          await this.sessions.create(manager, userId),
-        );
         if (
           !(await this.challenges.claim(
             manager,
@@ -180,6 +173,14 @@ export class LoginService implements OnModuleInit {
             error: new ChallengeRejected('invalid_challenge', 'claim_lost'),
           };
         }
+        // The session only after a won claim, so a lost race commits no session row (D94). Signed
+        // before the commit: if signing fails, the claim rolls back with it and the same code can be
+        // tried again (spec 1.2 §1.3.2).
+        const pair = this.tokens.issuePair(
+          userId,
+          user!.session_version,
+          await this.sessions.create(manager, userId),
+        );
         return { ok: true, value: { pair, id: checked.value.id } };
       },
     );

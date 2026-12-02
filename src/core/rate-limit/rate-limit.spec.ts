@@ -37,6 +37,7 @@ describe('RATE_LIMIT_POLICIES', () => {
       login_ip: [30, 60, 'ip'],
       login_failures: [5, 900, 'custom'],
       refresh_ip: [30, 60, 'ip'],
+      logout_ip: [30, 60, 'ip'],
       profile_read_self: [120, 60, 'custom'],
       profile_read_foreign: [60, 60, 'custom'],
       user_update: [30, 3600, 'user'],

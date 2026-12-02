@@ -53,7 +53,7 @@ One row per login (issue #26, D90). No token, IP or user agent is stored.
 | Column | Type | Notes |
 |---|---|---|
 | `id` | uuid | primary key; `sid` in both tokens |
-| `user_id` | uuid | → `users` (`fk_auth_sessions_user`); rows are deleted when the user is anonymized |
+| `user_id` | uuid | → `users` (`fk_auth_sessions_user`); rows are deleted by the `sessions` eraser when the user is deleted (D94) |
 | `refresh_generation` | integer, default 0 | the only refresh token that works carries this as `gen` (D91) |
 | `created_at`, `last_used_at` | timestamptz(3) | `last_used_at` is the last rotation; the reuse grace window counts from it |
 | `expires_at` | timestamptz(3) | 30 days from the last rotation, like the refresh token |
@@ -63,7 +63,7 @@ One row per login (issue #26, D90). No token, IP or user agent is stored.
 |---|---|
 | `ck_auth_sessions_generation` | not negative |
 | `ck_auth_sessions_revoked` | `revoked_at` and `revoked_reason` are set together |
-| `idx_auth_sessions_user_id` | anonymization deletes a user's rows |
+| `idx_auth_sessions_user_id` | the eraser deletes a user's rows |
 | `idx_auth_sessions_expires_at`, `idx_auth_sessions_revoked_at` | retention deletes rows revoked or expired more than 30 days ago |
 
 ## Email challenges

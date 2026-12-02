@@ -419,8 +419,8 @@ describe('LoginService', () => {
       expect(tokens.issuePair).not.toHaveBeenCalled();
     });
 
-    it('answers a lost claim (a concurrent confirm) with 400', async () => {
-      const { service, engine } = setup();
+    it('answers a lost claim (a concurrent confirm) with 400 and creates no session (D94)', async () => {
+      const { service, engine, sessions, tokens } = setup();
       engine.claim.mockResolvedValueOnce(false);
 
       expect(
@@ -428,10 +428,12 @@ describe('LoginService', () => {
           service.confirm({ attemptId: ATTEMPT, code: '123456' }),
         ),
       ).toBe('invalid_challenge');
+      expect(sessions.create).not.toHaveBeenCalled();
+      expect(tokens.issuePair).not.toHaveBeenCalled();
     });
 
-    it('does not claim when signing fails, so the code can be tried again', async () => {
-      const { service, engine, tokens } = setup();
+    it('signs after the claim inside the transaction, so a signing failure rolls the claim back', async () => {
+      const { service, engine, tokens, sessions } = setup();
       tokens.issuePair.mockImplementationOnce(() => {
         throw new AppException('service_unavailable');
       });
@@ -441,7 +443,10 @@ describe('LoginService', () => {
           service.confirm({ attemptId: ATTEMPT, code: '123456' }),
         ),
       ).toBe('service_unavailable');
-      expect(engine.claim).not.toHaveBeenCalled();
+      // Thrown inside the transaction callback, so the claim and the session row roll back.
+      expect(engine.claim.mock.invocationCallOrder[0]).toBeLessThan(
+        sessions.create.mock.invocationCallOrder[0],
+      );
     });
 
     it.each<[string, Record<string, string>]>([

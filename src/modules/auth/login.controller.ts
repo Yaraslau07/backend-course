@@ -109,6 +109,8 @@ export class LoginController {
 
   @Post('logout')
   @Public()
+  // Logout writes (it revokes a session) since issue #26, so it is limited like refresh (D94).
+  @RateLimit('logout_ip')
   @HttpCode(204)
   @ApiOperation({
     summary: 'Clear both cookies (always 204, with or without a session)',

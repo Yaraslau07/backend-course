@@ -334,6 +334,19 @@ describe('Sessions (e2e)', () => {
         }),
       );
     });
+
+    it('allows 30 logouts per IP per minute; the 31st is 429 (D94)', async () => {
+      const from = ip();
+      for (let i = 0; i < 30; i++) {
+        expect(
+          (await send(app, '/auth/logout', { remoteAddress: from })).status,
+        ).toBe(204);
+      }
+      const res = await send(app, '/auth/logout', { remoteAddress: from });
+
+      expect(res.status).toBe(429);
+      expect(res.body.code).toBe('too_many_requests');
+    });
   });
 
   describe('the access check on protected routes (spec 1.2 §1.3.6)', () => {
