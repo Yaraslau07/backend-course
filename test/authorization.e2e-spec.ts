@@ -254,7 +254,7 @@ describe('401 invalid_session for every identity failure (spec 1.3 §1.4)', () =
   });
 
   it('accepts the access token from the cookie only', async () => {
-    const token = app.get(TokenService).issuePair(actor.id).access;
+    const token = app.get(TokenService).issuePair(actor.id, 0).access;
 
     const header = await call('GET', '/__routes/protected', {
       headers: { authorization: `Bearer ${token}` },

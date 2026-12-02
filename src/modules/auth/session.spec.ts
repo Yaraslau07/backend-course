@@ -80,7 +80,7 @@ describe('TokenService', () => {
   const tokens = new TokenService(config());
 
   it('signs a pair that verifies only as its own kind', () => {
-    const pair = tokens.issuePair(USER);
+    const pair = tokens.issuePair(USER, 0);
 
     expect(tokens.verify('access', pair.access)).toMatchObject({
       ok: true,
@@ -97,14 +97,27 @@ describe('TokenService', () => {
     });
   });
 
+  it("carries the user's session version in both tokens (issue #27, D83)", () => {
+    const pair = tokens.issuePair(USER, 4);
+
+    expect(tokens.verify('access', pair.access)).toMatchObject({
+      ok: true,
+      claims: { sv: 4 },
+    });
+    expect(tokens.verify('refresh', pair.refresh)).toMatchObject({
+      ok: true,
+      claims: { sv: 4 },
+    });
+  });
+
   it('answers a signing failure with 503 service_unavailable', () => {
     jest.spyOn(jwt, 'signJwt').mockImplementation(() => {
       throw new Error('boom');
     });
 
-    expect(() => tokens.issuePair(USER)).toThrow(AppException);
+    expect(() => tokens.issuePair(USER, 0)).toThrow(AppException);
     try {
-      tokens.issuePair(USER);
+      tokens.issuePair(USER, 0);
     } catch (error) {
       expect((error as AppException).code).toBe('service_unavailable');
     }
@@ -201,14 +214,14 @@ describe('AuthCookies', () => {
 describe('AccessAuthenticator', () => {
   const tokens = new TokenService(config());
   const cookies = new AuthCookies(config());
-  const access = () => tokens.issuePair(USER).access;
+  const access = () => tokens.issuePair(USER, 0).access;
 
   it('gives the user id of an active user and records it on the request', async () => {
     const request = requestWith({ access_token: access() });
 
     expect(
       await new AccessAuthenticator(
-        dbReturning([{ status: 'active' }]).db,
+        dbReturning([{ status: 'active', session_version: 0 }]).db,
         tokens,
         cookies,
       ).authenticate(request),
@@ -218,7 +231,7 @@ describe('AccessAuthenticator', () => {
 
   it.each<[string, unknown[]]>([
     ['an absent user', []],
-    ['a blocked user', [{ status: 'blocked' }]],
+    ['a blocked user', [{ status: 'blocked', session_version: 0 }]],
   ])('answers %s with 401 invalid_session', async (_name, rows) => {
     const auth = new AccessAuthenticator(dbReturning(rows).db, tokens, cookies);
 
@@ -229,8 +242,42 @@ describe('AccessAuthenticator', () => {
     ).toBe('invalid_session');
   });
 
+  it('selects the session version with the status, in the one user read', async () => {
+    const { db, query } = dbReturning([
+      { status: 'active', session_version: 0 },
+    ]);
+
+    await new AccessAuthenticator(db, tokens, cookies).authenticate(
+      requestWith({ access_token: access() }),
+    );
+    expect(query).toHaveBeenCalledTimes(1);
+    expect((query.mock.calls as unknown[][])[0][0]).toContain(
+      'session_version',
+    );
+  });
+
+  it('answers a token from an older session version with 401, logged as revoked', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn');
+    const auth = new AccessAuthenticator(
+      dbReturning([{ status: 'active', session_version: 1 }]).db,
+      tokens,
+      cookies,
+    );
+
+    expect(
+      await codeOf(() =>
+        auth.authenticate(requestWith({ access_token: access() })),
+      ),
+    ).toBe('invalid_session');
+    expect((warn.mock.calls as unknown[][])[0][0]).toMatchObject({
+      category: 'revoked',
+    });
+  });
+
   it('answers a bad token with 401 without touching the database', async () => {
-    const { db, query } = dbReturning([{ status: 'active' }]);
+    const { db, query } = dbReturning([
+      { status: 'active', session_version: 0 },
+    ]);
     const auth = new AccessAuthenticator(db, tokens, cookies);
 
     expect(await codeOf(() => auth.authenticate(requestWith()))).toBe(
@@ -268,11 +315,11 @@ describe('AccessAuthenticator', () => {
 
 describe('SessionService', () => {
   const tokens = new TokenService(config());
-  const refresh = () => tokens.issuePair(USER).refresh;
+  const refresh = () => tokens.issuePair(USER, 0).refresh;
 
   it('signs a new pair for an active user', async () => {
     const pair = await new SessionService(
-      dbReturning([{ status: 'active' }]).db,
+      dbReturning([{ status: 'active', session_version: 0 }]).db,
       tokens,
     ).refresh(refresh());
 
@@ -281,12 +328,16 @@ describe('SessionService', () => {
   });
 
   it.each<[string, string | undefined, unknown[]]>([
-    ['no token', undefined, [{ status: 'active' }]],
-    ['an access token', 'access', [{ status: 'active' }]],
-    ['a deleting user', 'refresh', [{ status: 'deleting' }]],
+    ['no token', undefined, [{ status: 'active', session_version: 0 }]],
+    ['an access token', 'access', [{ status: 'active', session_version: 0 }]],
+    [
+      'a deleting user',
+      'refresh',
+      [{ status: 'deleting', session_version: 0 }],
+    ],
     ['an absent user', 'refresh', []],
   ])('answers %s with 401 invalid_session', async (_name, kind, rows) => {
-    const pair = tokens.issuePair(USER);
+    const pair = tokens.issuePair(USER, 0);
     const token =
       kind === undefined
         ? undefined
@@ -299,6 +350,34 @@ describe('SessionService', () => {
         new SessionService(dbReturning(rows).db, tokens).refresh(token),
       ),
     ).toBe('invalid_session');
+  });
+
+  it('refuses a refresh token from an older session version (issue #27)', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn');
+
+    expect(
+      await codeOf(() =>
+        new SessionService(
+          dbReturning([{ status: 'active', session_version: 2 }]).db,
+          tokens,
+        ).refresh(refresh()),
+      ),
+    ).toBe('invalid_session');
+    expect((warn.mock.calls as unknown[][])[0][0]).toMatchObject({
+      category: 'revoked',
+    });
+  });
+
+  it('signs the new pair with the current session version', async () => {
+    const current = tokens.issuePair(USER, 3).refresh;
+    const pair = await new SessionService(
+      dbReturning([{ status: 'active', session_version: 3 }]).db,
+      tokens,
+    ).refresh(current);
+
+    expect(tokens.verify('access', pair.access)).toMatchObject({
+      claims: { sv: 3 },
+    });
   });
 
   it('lets a database failure through for the error filter (503, not 401)', async () => {

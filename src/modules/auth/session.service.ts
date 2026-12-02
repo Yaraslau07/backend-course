@@ -4,12 +4,14 @@ import { DataSource } from 'typeorm';
 
 import { AppException } from '@/core/errors/app.exception';
 
+import type { UserSession } from './access-authenticator';
 import { TokenService, type TokenPair } from './tokens/token.service';
 
 /**
- * Spec 1.2 §1.3.4–1.3.5. Sessions are not stored: refresh checks the token and the user's current
- * status, then signs a new pair; the used refresh stays valid until its own exp (no rotation
- * tracking, no denylist). Logout only clears cookies, so it needs nothing here.
+ * Spec 1.2 §1.3.4–1.3.5. Sessions are not stored: refresh checks the token against the user's
+ * current status and session version, then signs a new pair; the used refresh stays valid until
+ * its own exp or the user's next version bump (no rotation tracking, no denylist, D83). Logout
+ * only clears cookies, so it needs nothing here.
  */
 @Injectable()
 export class SessionService {
@@ -29,13 +31,16 @@ export class SessionService {
     if (!checked.ok) this.refuse(checked.failure);
     const userId = checked.claims.sub;
 
-    const rows = await this.db.query<{ status: string }[]>(
-      `SELECT id, status FROM users WHERE id = $1`,
+    const rows = await this.db.query<UserSession[]>(
+      `SELECT id, status, session_version FROM users WHERE id = $1`,
       [userId],
     );
     if (rows[0]?.status !== 'active') this.refuse('user_inactive', userId);
+    // An email change bumps the version, which ends every session signed before it (D83).
+    if (rows[0].session_version !== checked.claims.sv)
+      this.refuse('revoked', userId);
 
-    const pair = this.tokens.issuePair(userId);
+    const pair = this.tokens.issuePair(userId, rows[0].session_version);
     this.logger.log(
       { event: 'refresh', result: 'success', userId },
       'session refreshed',

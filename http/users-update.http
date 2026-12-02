@@ -1,5 +1,6 @@
 # C13 (spec 1.5). Sign in with auth.http. The HTTP client keeps access cookies.
-# Self uses users@update; foreign writes and direct email/status need update_any too.
+# Self uses users@update; foreign writes and status need update_any too.
+# An email changes only through the owner's password + confirmed challenge (issue #27).
 @userId = <your-user-id>
 @targetUserId = <another-user-id>
 @challengeId = <challengeId-from-202>
@@ -16,17 +17,23 @@ Content-Type: application/json
 
 {"displayName": null}
 
-### Direct self email without update_any: 403; use the challenge below
+### Email in a PATCH: 400 bad_request for everyone, admins included (issue #27); use the challenge below
 PATCH {{baseUrl}}/users/{{userId}}
 Content-Type: application/json
 
 {"email": "new@example.com"}
 
-### Start self email change: 202; inspect Mailpit at localhost:8025
+### Start self email change: 202; the code goes to the new address, a warning to the current one (Mailpit, localhost:8025)
 POST {{baseUrl}}/users/{{userId}}/email-change
 Content-Type: application/json
 
-{"newEmail": "new@example.com"}
+{"newEmail": "new@example.com", "password": "correct horse 1"}
+
+### A wrong current password: 403 reauthentication_failed; the 6th failure in 15 min is 429 (shared with deletion)
+POST {{baseUrl}}/users/{{userId}}/email-change
+Content-Type: application/json
+
+{"newEmail": "new@example.com", "password": "wrong horse 2"}
 
 ### Resend: 429 until 60 seconds; at most five issued emails per hour
 POST {{baseUrl}}/users/{{userId}}/email-change/resend
@@ -34,7 +41,8 @@ Content-Type: application/json
 
 {"challengeId": "{{challengeId}}"}
 
-### Confirm OTP with the same active session: 200
+### Confirm OTP with the same active session: 200 and a new cookie pair; every other session is signed out
+# and the old address gets a notice. The HTTP client keeps the new cookies.
 POST {{baseUrl}}/users/{{userId}}/email-change/confirm
 Content-Type: application/json
 
@@ -64,7 +72,7 @@ GET {{baseUrl}}/users/{{userId}}/photo
 ### Clear photo: 204, no body; repeat is a timestamp no-op
 DELETE {{baseUrl}}/users/{{userId}}/photo
 
-### Admin direct email: 200; cancels an outstanding self challenge as admin_override
+### Admin direct email: 400 bad_request (removed by issue #27); the target's own challenge is untouched
 PATCH {{baseUrl}}/users/{{targetUserId}}
 Content-Type: application/json
 

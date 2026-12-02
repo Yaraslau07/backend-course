@@ -22,12 +22,18 @@ import {
   ObjectStorage,
   STORAGE_ADOPTION_LOCK,
 } from '@/modules/storage/object-storage';
+import { MailService, MailUnavailableError } from '@/core/mail/mail.service';
+import { StepUpAuth } from '@/modules/auth/step-up';
+import {
+  TokenService,
+  type TokenPair,
+} from '@/modules/auth/tokens/token.service';
 import { safeProfile, type ProfileRow, type SafeProfile } from './safe-profile';
 import { PhotoNormalizer, type PhotoInput } from './photo-normalizer';
 import {
   patchFields,
   normalizePatch,
-  emailInput,
+  emailChangeInput,
   challengeInput,
 } from './update-input';
 import { validateUserId } from './user-list-query';
@@ -49,6 +55,9 @@ export class UsersUpdateService {
     private readonly limiter: RateLimiter,
     private readonly storage: ObjectStorage,
     private readonly photos: PhotoNormalizer,
+    private readonly stepUp: StepUpAuth,
+    private readonly tokens: TokenService,
+    private readonly mail: MailService,
   ) {}
 
   async patch(
@@ -58,7 +67,7 @@ export class UsersUpdateService {
   ): Promise<SafeProfile> {
     const fields = patchFields(raw);
     await this.permit(actor, target, 'patch');
-    if (Object.hasOwn(fields, 'email') || Object.hasOwn(fields, 'status'))
+    if (Object.hasOwn(fields, 'status'))
       await this.authorizer.authorize(
         actor,
         'users',
@@ -82,24 +91,18 @@ export class UsersUpdateService {
           input.displayName !== row.display_name
         )
           add('display_name', input.displayName);
-        const emailChanged =
-          input.email !== undefined && input.email !== row.email;
         const statusChanged =
           input.status !== undefined && input.status !== row.status;
-        if (emailChanged) add('email', input.email);
         if (statusChanged) add('status', input.status);
+        // A block ends every session for good: without the bump, tokens from before the block
+        // (a stolen 30-day refresh included) would work again after an unblock (D83, D87).
+        if (statusChanged && input.status === 'blocked')
+          sets.push('session_version = session_version + 1');
         if (!sets.length) return this.view(row);
         const [[updated]] = await manager.query<[ProfileRow[], number]>(
           `UPDATE users SET ${sets.join(', ')}, updated_at = clock_timestamp() WHERE id = $1 RETURNING ${FIELDS}`,
           values,
         );
-        if (emailChanged)
-          await this.challenges.consumeOutstanding(
-            manager,
-            'email_change',
-            row.id,
-            'admin_override',
-          );
         if (statusChanged && input.status === 'blocked') {
           await assertRbacManagerRemains(manager);
           await this.challenges.consumeOutstanding(
@@ -135,19 +138,31 @@ export class UsersUpdateService {
     });
   }
 
+  /**
+   * Spec 1.5 §1.3.2, with the current password first (issue #27, D84): owner, body, password, then
+   * the transaction. After the challenge mail, the current address gets a warning (D85).
+   */
   async startEmail(
     actor: string,
     target: string,
     raw: unknown,
   ): Promise<Record<string, unknown>> {
     this.self(actor, target);
-    const address = emailInput(raw);
+    const { newEmail: address, password } = emailChangeInput(raw);
+    const verified = await this.stepUp.verify(
+      actor,
+      password,
+      'UsersUpdate.emailChange',
+    );
     const outcome = await this.db.transaction(
       async (
         manager,
-      ): Promise<Outcome<{ issued: IssuedChallenge; address: string }>> => {
+      ): Promise<
+        Outcome<{ issued: IssuedChallenge; address: string; current: string }>
+      > => {
         const row = await this.lock(manager, actor);
         if (row.status !== 'active') return this.inactive(manager, actor);
+        await this.stepUp.assertCurrent(manager, actor, verified);
         if (row.email === address) throw new AppException('conflict');
         const [occupied] = await manager.query<{ id: string }[]>(
           `SELECT id FROM users WHERE email = $1`,
@@ -161,9 +176,16 @@ export class UsersUpdateService {
         });
         if (!issued.ok) return issued;
         await this.emailBudget(manager, actor);
-        return { ok: true, value: { issued: issued.value, address } };
+        return {
+          ok: true,
+          value: { issued: issued.value, address, current: row.email },
+        };
       },
     );
+    // The warning goes out once the challenge is committed, whether or not its own mail gets
+    // through: a challenge kept after an SMTP failure can still be resent and confirmed (D87).
+    if (outcome.ok)
+      void this.notify(outcome.value.current, 'email_change_requested');
     return this.deliver(outcome);
   }
 
@@ -201,15 +223,25 @@ export class UsersUpdateService {
     return this.deliver(outcome);
   }
 
+  /**
+   * Spec 1.5 §1.3.3, plus issue #27 (D83, D85): the same savepoint that changes the address bumps
+   * the session version, which revokes every earlier token of the user. A new pair for this client
+   * is signed inside the transaction, so a signing failure rolls the change back. After commit, the
+   * old address is told, best effort.
+   */
   async confirmEmail(
     actor: string,
     target: string,
     raw: unknown,
-  ): Promise<SafeProfile> {
+  ): Promise<{ profile: SafeProfile; pair: TokenPair }> {
     this.self(actor, target);
     const input = challengeInput(raw);
     const outcome = await this.db.transaction(
-      async (manager): Promise<Outcome<SafeProfile>> => {
+      async (
+        manager,
+      ): Promise<
+        Outcome<{ profile: SafeProfile; pair: TokenPair; previous: string }>
+      > => {
         const row = await this.lock(manager, actor);
         if (row.status !== 'active') return this.inactive(manager, actor);
         const checked = await this.challenges.confirm(manager, 'email_change', {
@@ -231,12 +263,29 @@ export class UsersUpdateService {
             ))
           )
             throw new AppException('invalid_challenge');
-          const [[updated]] = await manager.query<[ProfileRow[], number]>(
-            `UPDATE users SET email = $2, updated_at = clock_timestamp() WHERE id = $1 RETURNING ${FIELDS}`,
+          const [[updated]] = await manager.query<
+            [(ProfileRow & { session_version: number })[], number]
+          >(
+            `UPDATE users SET email = $2, session_version = session_version + 1, updated_at = clock_timestamp() WHERE id = $1 RETURNING ${FIELDS}, session_version`,
             [actor, checked.value.newEmail],
           );
+          // Secrets already mailed to the old address must die with it: an open login challenge
+          // would otherwise sign in whoever holds the old mailbox, at the new session version.
+          // Inside the savepoint, so an email_conflict rolls this back too.
+          for (const scenario of ['login', 'deletion'] as const)
+            await this.challenges.consumeOutstanding(
+              manager,
+              scenario,
+              actor,
+              'replaced',
+            );
+          // Before commit: a signing failure (503) rolls the change back and the code stays usable.
+          const pair = this.tokens.issuePair(actor, updated.session_version);
           await manager.query('RELEASE SAVEPOINT email_update');
-          return { ok: true, value: this.view(updated) };
+          return {
+            ok: true,
+            value: { profile: this.view(updated), pair, previous: row.email },
+          };
         } catch (error) {
           const dbError = classifyDbError(error);
           if (
@@ -264,11 +313,13 @@ export class UsersUpdateService {
         event: 'email_change_confirm',
         actorUserId: actor,
         result: outcome.ok ? 'success' : 'refused',
+        ...(outcome.ok ? { sessionsRevoked: true } : {}),
       },
       'email confirmation finished',
     );
     if (!outcome.ok) throw outcome.error;
-    return outcome.value;
+    void this.notify(outcome.value.previous, 'email_changed');
+    return { profile: outcome.value.profile, pair: outcome.value.pair };
   }
 
   async upload(
@@ -349,6 +400,31 @@ export class UsersUpdateService {
         await this.enqueue(manager, row.photo_key, 'photo_cleared');
       }),
     );
+  }
+  /**
+   * Best effort (D85), and not awaited: the request already succeeded, so the response (with the
+   * new cookies, on confirm) must not wait up to the mail timeout. A failure is logged and
+   * swallowed; it never rejects. The log carries the notice and the safe failure reason (D34),
+   * never the address.
+   */
+  private async notify(
+    to: string,
+    notice: 'email_change_requested' | 'email_changed',
+  ): Promise<void> {
+    try {
+      await this.mail.sendNotice(to, notice);
+    } catch (error) {
+      this.logger.warn(
+        {
+          event: 'email_change_notice',
+          notice,
+          result: 'unavailable',
+          reason:
+            error instanceof MailUnavailableError ? error.reason : 'unknown',
+        },
+        'old-address notice not sent',
+      );
+    }
   }
   private async permit(
     actor: string,

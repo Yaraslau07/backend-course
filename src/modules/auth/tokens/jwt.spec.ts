@@ -21,6 +21,7 @@ const claims = (overrides: Partial<JwtClaims> = {}): JwtClaims => ({
   iat: NOW,
   exp: NOW + 900,
   token_use: 'access',
+  sv: 0,
   ...overrides,
 });
 
@@ -228,6 +229,34 @@ describe('verifyJwt()', () => {
     expect(verifyJwt(token, SECRET, expected())).toEqual({
       ok: false,
       failure: 'token_use',
+    });
+  });
+  describe('the session version claim (issue #27, D83)', () => {
+    it('signs and returns the version', () => {
+      expect(
+        verifyJwt(signJwt(claims({ sv: 7 }), SECRET), SECRET, expected()),
+      ).toEqual({ ok: true, claims: claims({ sv: 7 }) });
+    });
+
+    it('reads a token issued before the claim existed as version 0', () => {
+      const payload: Record<string, unknown> = { ...claims() };
+      delete payload.sv;
+      expect(verifyJwt(forge(HEADER, payload), SECRET, expected())).toEqual({
+        ok: true,
+        claims: claims({ sv: 0 }),
+      });
+    });
+
+    it.each<[string, unknown]>([
+      ['negative', -1],
+      ['a fraction', 1.5],
+      ['a string', '1'],
+      ['null', null],
+      ['beyond 2^31 - 1', 2 ** 31],
+    ])('reports a version that is %s as a claims failure', (_name, sv) => {
+      expect(
+        verifyJwt(forge(HEADER, { ...claims(), sv }), SECRET, expected()),
+      ).toEqual({ ok: false, failure: 'claims' });
     });
   });
 });

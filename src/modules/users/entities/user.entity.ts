@@ -36,6 +36,7 @@ import { USER_STATUSES, type UserStatus } from '../users.types';
   `"email" !~ '^\\s|\\s$' AND char_length("email") BETWEEN 3 AND 254`,
 )
 @Check('ck_users_display_name', `char_length("display_name") BETWEEN 1 AND 80`)
+@Check('ck_users_session_version', `"session_version" >= 0`)
 // Spec 1.6: password_hash may be null only when deleted, and a deleted row carries no name or photo.
 @Check(
   'ck_users_deleted_state',
@@ -63,6 +64,13 @@ export class User {
 
   @Column({ type: 'enum', enum: USER_STATUSES, enumName: 'user_status' })
   status: UserStatus;
+
+  /**
+   * Signed into both JWTs as `sv`. A token whose `sv` differs is refused, so bumping this revokes
+   * every session the user had without storing any token. An email change bumps it (issue #27, D83).
+   */
+  @Column({ name: 'session_version', type: 'integer', default: 0 })
+  sessionVersion: number;
 
   @Column(timestampNow('created_at'))
   createdAt: Date;

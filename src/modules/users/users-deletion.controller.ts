@@ -86,18 +86,36 @@ export class UsersDeletionController {
   @Post('deletion-challenge')
   @HttpCode(202)
   @RequirePermission('users', 'delete')
-  @ApiOperation({ summary: 'Email a deletion confirmation to yourself' })
+  @ApiOperation({
+    summary:
+      'Email a deletion confirmation to yourself; requires your current password (#27)',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['password'],
+      additionalProperties: false,
+      properties: {
+        password: { type: 'string', format: 'password', maxLength: 128 },
+      },
+    },
+  })
   @ApiAcceptedResponse({ schema: CHALLENGE })
+  @ApiResponse({
+    status: 403,
+    description: 'Wrong current password (reauthentication_failed)',
+  })
   @ApiResponse({ status: 409, description: 'A deletion job already exists' })
-  @ApiResponse({ status: 429, description: 'Cooldown or hourly email limit' })
+  @ApiResponse({
+    status: 429,
+    description: 'Cooldown, hourly email limit or 5 failed passwords',
+  })
   start(
     @CurrentUserId() actor: string,
     @Param('userId') target: string,
     @Body() body: unknown,
-    @Req() request: FastifyRequest,
   ) {
-    assertNoBody(body, request.headers);
-    return this.deletion.startChallenge(actor, target);
+    return this.deletion.startChallenge(actor, target, body);
   }
 
   @Post('deletion-challenge/resend')

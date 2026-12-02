@@ -9,6 +9,10 @@ import {
   ChallengeRejected,
 } from '@/modules/challenges/challenge-engine.service';
 import { ObjectStorage } from '@/modules/storage/object-storage';
+import { MailService, MailUnavailableError } from '@/core/mail/mail.service';
+import { Logger } from '@nestjs/common';
+import { StepUpAuth } from '@/modules/auth/step-up';
+import { TokenService } from '@/modules/auth/tokens/token.service';
 import { UsersUpdateService } from './users-update.service';
 import { PhotoNormalizer } from './photo-normalizer';
 import type { ProfileRow } from './safe-profile';
@@ -25,6 +29,9 @@ const row: ProfileRow = {
   created_at: new Date(0),
   updated_at: new Date(0),
 };
+const PASSWORD = 'correct horse 1';
+const HASH = '$argon2id$current';
+const PAIR = { access: 'a.b.c', refresh: 'd.e.f' };
 const issued = {
   id: challengeId,
   method: 'otp',
@@ -34,7 +41,7 @@ const issued = {
 function setup() {
   const state = {
     row: { ...row } as ProfileRow | undefined,
-    updated: { ...row },
+    updated: { ...row, email: 'new@example.com', session_version: 1 },
     occupied: false,
     holder: true,
     referenced: false,
@@ -86,6 +93,12 @@ function setup() {
   const photos = {
     normalize: jest.fn().mockResolvedValue(Buffer.from('normalized')),
   };
+  const stepUp = {
+    verify: jest.fn().mockResolvedValue(HASH),
+    assertCurrent: jest.fn().mockResolvedValue(undefined),
+  };
+  const tokens = { issuePair: jest.fn().mockReturnValue(PAIR) };
+  const mail = { sendNotice: jest.fn().mockResolvedValue(undefined) };
   const service = new UsersUpdateService(
     { query: sql, transaction } as unknown as DataSource,
     {
@@ -98,6 +111,9 @@ function setup() {
     limiter as unknown as RateLimiter,
     storage as unknown as ObjectStorage,
     photos as unknown as PhotoNormalizer,
+    stepUp as unknown as StepUpAuth,
+    tokens as unknown as TokenService,
+    mail as unknown as MailService,
   );
   return {
     service,
@@ -110,8 +126,13 @@ function setup() {
     limiter,
     storage,
     photos,
+    stepUp,
+    tokens,
+    mail,
   };
 }
+const start = (s: ReturnType<typeof setup>, newEmail = 'new@example.com') =>
+  s.service.startEmail(actor, actor, { newEmail, password: PASSWORD });
 const confirm = (s: ReturnType<typeof setup>) =>
   s.service.confirmEmail(actor, actor, { challengeId, code: '123456' });
 const file = () =>
@@ -127,7 +148,6 @@ describe('transactional profile changes', () => {
     const s = setup();
     await s.service.patch(actor, actor, {
       displayName: null,
-      email: row.email,
       status: 'active',
     });
     expect(s.authorizer.authorize).toHaveBeenCalled();
@@ -139,20 +159,46 @@ describe('transactional profile changes', () => {
     );
     s.sql.mockClear();
     await expect(
-      s.service.patch(actor, actor, { email: 'new@example.com' }),
+      s.service.patch(actor, actor, { status: 'blocked' }),
     ).rejects.toMatchObject({ code: 'permission_denied' });
     expect(s.sql).not.toHaveBeenCalled();
+  });
+  it('refuses any email in a PATCH before permissions or lookups (issue #27, D85)', async () => {
+    const s = setup();
+    await expect(
+      s.service.patch(actor, other, { email: 'new@example.com' }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    expect(s.ownership.selfOr).not.toHaveBeenCalled();
+    expect(s.authorizer.authorize).not.toHaveBeenCalled();
+    expect(s.transaction).not.toHaveBeenCalled();
+  });
+  it('ends every session on a block by bumping the session version, and only on a block (D87)', async () => {
+    const bumps = (s: ReturnType<typeof setup>) =>
+      s.sql.mock.calls.some(
+        ([text]) =>
+          text.startsWith('UPDATE users') &&
+          text.includes('session_version = session_version + 1'),
+      );
+    const blocked = setup();
+    await blocked.service.patch(actor, other, { status: 'blocked' });
+    expect(bumps(blocked)).toBe(true);
+    const unblocked = setup();
+    unblocked.state.row!.status = 'blocked';
+    await unblocked.service.patch(actor, other, { status: 'active' });
+    expect(bumps(unblocked)).toBe(false);
+    const renamed = setup();
+    await renamed.service.patch(actor, other, { displayName: 'Name' });
+    expect(bumps(renamed)).toBe(false);
   });
   it('locks policy before user, checks the last holder, and consumes challenges on a block', async () => {
     const s = setup();
     await s.service.patch(actor, other, {
       displayName: 'Name',
-      email: 'new@example.com',
       status: 'blocked',
     });
     expect(s.sql.mock.calls[0][0]).toContain('rbac_policy_state');
     expect(s.sql.mock.calls[1][0]).toContain('FOR UPDATE');
-    expect(s.challenges.consumeOutstanding).toHaveBeenCalledWith(
+    expect(s.challenges.consumeOutstanding).not.toHaveBeenCalledWith(
       expect.anything(),
       'email_change',
       actor,
@@ -196,26 +242,19 @@ describe('transactional profile changes', () => {
       ).rejects.toMatchObject({ code: 'conflict' });
     },
   );
-  it('returns 404 for absent targets and maps unique email conflicts', async () => {
+  it('returns 404 for absent targets', async () => {
     const s = setup();
     s.state.row = undefined;
     await expect(
       s.service.patch(actor, 'absent', { displayName: 'Name' }),
     ).rejects.toMatchObject({ code: 'not_found' });
-    const collision = setup();
-    collision.transaction.mockRejectedValueOnce(unique());
-    await expect(
-      collision.service.patch(actor, actor, { email: 'new@example.com' }),
-    ).rejects.toMatchObject({ code: 'email_taken' });
   });
 });
 
 describe('email challenge transactions', () => {
   it('issues and resends after committing, consumes quota on the same manager', async () => {
     const s = setup();
-    expect(
-      await s.service.startEmail(actor, actor, { newEmail: 'new@example.com' }),
-    ).toEqual({ confirmationRequired: true, challengeId });
+    expect(await start(s)).toEqual({ confirmationRequired: true, challengeId });
     expect(s.challenges.deliver.mock.invocationCallOrder[0]).toBeGreaterThan(
       s.transaction.mock.invocationCallOrder[0],
     );
@@ -232,21 +271,17 @@ describe('email challenge transactions', () => {
   });
   it('rejects occupied/current emails and enforces hourly quota', async () => {
     const s = setup();
-    await expect(
-      s.service.startEmail(actor, actor, { newEmail: row.email }),
-    ).rejects.toMatchObject({ code: 'conflict' });
+    await expect(start(s, row.email)).rejects.toMatchObject({
+      code: 'conflict',
+    });
     s.state.occupied = true;
-    await expect(
-      s.service.startEmail(actor, actor, { newEmail: 'new@example.com' }),
-    ).rejects.toMatchObject({ code: 'email_taken' });
+    await expect(start(s)).rejects.toMatchObject({ code: 'email_taken' });
     s.state.occupied = false;
     s.limiter.consume.mockResolvedValue({
       allowed: false,
       retryAfterSeconds: 123,
     });
-    await expect(
-      s.service.startEmail(actor, actor, { newEmail: 'new@example.com' }),
-    ).rejects.toMatchObject({
+    await expect(start(s)).rejects.toMatchObject({
       code: 'too_many_requests',
       extras: { retryAfterSeconds: 123 },
     });
@@ -256,9 +291,7 @@ describe('email challenge transactions', () => {
     const s = setup();
     const error = new ChallengeRejected('resend_cooldown', 'cooldown');
     s.challenges.issue.mockResolvedValue({ ok: false, error });
-    await expect(
-      s.service.startEmail(actor, actor, { newEmail: 'new@example.com' }),
-    ).rejects.toBe(error);
+    await expect(start(s)).rejects.toBe(error);
     s.challenges.resend.mockResolvedValue({ ok: false, error });
     await expect(
       s.service.resendEmail(actor, actor, { challengeId }),
@@ -268,9 +301,9 @@ describe('email challenge transactions', () => {
     smtp.challenges.deliver.mockRejectedValue(
       new AppException('service_unavailable', { confirmationRequired: true }),
     );
-    await expect(
-      smtp.service.startEmail(actor, actor, { newEmail: 'new@example.com' }),
-    ).rejects.toMatchObject({ code: 'service_unavailable' });
+    await expect(start(smtp)).rejects.toMatchObject({
+      code: 'service_unavailable',
+    });
     expect(smtp.limiter.consume).toHaveBeenCalled();
   });
   it.each(['start', 'resend', 'confirm'])(
@@ -280,7 +313,7 @@ describe('email challenge transactions', () => {
       s.state.row!.status = 'blocked';
       const result =
         flow === 'start'
-          ? s.service.startEmail(actor, actor, { newEmail: 'new@example.com' })
+          ? start(s)
           : flow === 'resend'
             ? s.service.resendEmail(actor, actor, { challengeId })
             : confirm(s);
@@ -340,6 +373,197 @@ describe('email challenge transactions', () => {
     const down = setup();
     down.sql.mockRejectedValueOnce(new Error('database down'));
     await expect(confirm(down)).rejects.toThrow('database down');
+  });
+});
+
+describe('step-up and notices for email change (issue #27)', () => {
+  it('checks the current password before the transaction, then re-checks it under the user lock', async () => {
+    const s = setup();
+    await start(s);
+    expect(s.stepUp.verify).toHaveBeenCalledWith(
+      actor,
+      PASSWORD,
+      'UsersUpdate.emailChange',
+    );
+    expect(s.stepUp.verify.mock.invocationCallOrder[0]).toBeLessThan(
+      s.transaction.mock.invocationCallOrder[0],
+    );
+    expect(s.stepUp.assertCurrent).toHaveBeenCalledWith(
+      expect.objectContaining({ query: s.sql }),
+      actor,
+      HASH,
+    );
+  });
+  it('opens no transaction, uses no quota and sends nothing after a wrong password', async () => {
+    const s = setup();
+    s.stepUp.verify.mockRejectedValue(
+      new AppException('reauthentication_failed'),
+    );
+    await expect(start(s)).rejects.toMatchObject({
+      code: 'reauthentication_failed',
+    });
+    expect(s.transaction).not.toHaveBeenCalled();
+    expect(s.limiter.consume).not.toHaveBeenCalled();
+    expect(s.challenges.deliver).not.toHaveBeenCalled();
+    expect(s.mail.sendNotice).not.toHaveBeenCalled();
+  });
+  it('checks ownership and the body before the password', async () => {
+    const s = setup();
+    s.ownership.assertOwner.mockImplementation(() => {
+      throw new AppException('ownership_denied');
+    });
+    await expect(start(s)).rejects.toMatchObject({ code: 'ownership_denied' });
+    const bad = setup();
+    await expect(
+      bad.service.startEmail(actor, actor, { newEmail: 'new@example.com' }),
+    ).rejects.toMatchObject({ code: 'bad_request' });
+    expect(s.stepUp.verify).not.toHaveBeenCalled();
+    expect(bad.stepUp.verify).not.toHaveBeenCalled();
+  });
+  it('warns the current address once the challenge is committed, best effort', async () => {
+    const s = setup();
+    await start(s);
+    expect(s.mail.sendNotice).toHaveBeenCalledWith(
+      row.email,
+      'email_change_requested',
+    );
+    expect(s.mail.sendNotice.mock.invocationCallOrder[0]).toBeGreaterThan(
+      s.transaction.mock.invocationCallOrder[0],
+    );
+    // A kept challenge can be resent and confirmed later, so the owner is warned even then (D87).
+    const down = setup();
+    down.challenges.deliver.mockRejectedValue(
+      new AppException('service_unavailable'),
+    );
+    await expect(start(down)).rejects.toMatchObject({
+      code: 'service_unavailable',
+    });
+    expect(down.mail.sendNotice).toHaveBeenCalledWith(
+      row.email,
+      'email_change_requested',
+    );
+    const refused = setup();
+    refused.challenges.issue.mockResolvedValue({
+      ok: false,
+      error: new ChallengeRejected('resend_cooldown', 'cooldown'),
+    });
+    await expect(start(refused)).rejects.toMatchObject({
+      code: 'resend_cooldown',
+    });
+    expect(refused.mail.sendNotice).not.toHaveBeenCalled();
+    const smtp = setup();
+    smtp.mail.sendNotice.mockRejectedValue(
+      new AppException('service_unavailable'),
+    );
+    await expect(start(smtp)).resolves.toEqual({
+      confirmationRequired: true,
+      challengeId,
+    });
+  });
+  it('resends without a password and without a second warning', async () => {
+    const s = setup();
+    await s.service.resendEmail(actor, actor, { challengeId });
+    expect(s.stepUp.verify).not.toHaveBeenCalled();
+    expect(s.mail.sendNotice).not.toHaveBeenCalled();
+  });
+  it('bumps the session version, signs a pair with it before commit, and notifies the old address', async () => {
+    const s = setup();
+    const result = await confirm(s);
+    expect(result.profile.email).toBe('new@example.com');
+    expect(result.pair).toBe(PAIR);
+    const update = s.sql.mock.calls.find(([text]) =>
+      text.startsWith('UPDATE users SET email'),
+    )!;
+    expect(update[0]).toContain('session_version = session_version + 1');
+    expect(update[0]).toContain('session_version');
+    expect(s.tokens.issuePair).toHaveBeenCalledWith(actor, 1);
+    expect(s.mail.sendNotice).toHaveBeenCalledWith(row.email, 'email_changed');
+    expect(s.mail.sendNotice.mock.invocationCallOrder[0]).toBeGreaterThan(
+      s.transaction.mock.invocationCallOrder[0],
+    );
+  });
+  it('ends secrets mailed to the old address: open login and deletion challenges, inside the savepoint', async () => {
+    const s = setup();
+    await confirm(s);
+    for (const scenario of ['login', 'deletion'])
+      expect(s.challenges.consumeOutstanding).toHaveBeenCalledWith(
+        expect.anything(),
+        scenario,
+        actor,
+        'replaced',
+      );
+    const consumed = s.challenges.consumeOutstanding.mock.invocationCallOrder;
+    const released = s.sql.mock.calls.findIndex(
+      ([text]) => text === 'RELEASE SAVEPOINT email_update',
+    );
+    expect(Math.max(...consumed)).toBeLessThan(
+      s.sql.mock.invocationCallOrder[released],
+    );
+  });
+  it('answers without waiting for the notice', async () => {
+    for (const flow of ['start', 'confirm'] as const) {
+      const s = setup();
+      s.mail.sendNotice.mockReturnValue(new Promise(() => undefined));
+      await expect(
+        flow === 'start' ? start(s) : confirm(s),
+      ).resolves.toBeDefined();
+      expect(s.mail.sendNotice).toHaveBeenCalled();
+    }
+  });
+  it('logs the safe mail failure reason of a lost notice, never the address', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const s = setup();
+    s.mail.sendNotice.mockRejectedValue(
+      new MailUnavailableError('ECONNECTION'),
+    );
+    await confirm(s);
+    await new Promise((resolve) => setImmediate(resolve));
+    const entry = (warn.mock.calls as unknown[][]).find(
+      ([fields]) =>
+        (fields as { event?: string }).event === 'email_change_notice',
+    )?.[0];
+    expect(entry).toMatchObject({
+      result: 'unavailable',
+      reason: 'ECONNECTION',
+    });
+    expect(JSON.stringify(entry)).not.toContain(row.email);
+    warn.mockRestore();
+  });
+  it('still answers the change when the notice cannot be sent', async () => {
+    const s = setup();
+    s.mail.sendNotice.mockRejectedValue(
+      new AppException('service_unavailable'),
+    );
+    await expect(confirm(s)).resolves.toMatchObject({ pair: PAIR });
+  });
+  it('rolls the change back and sends nothing when signing fails', async () => {
+    const s = setup();
+    s.tokens.issuePair.mockImplementation(() => {
+      throw new AppException('service_unavailable');
+    });
+    await expect(confirm(s)).rejects.toMatchObject({
+      code: 'service_unavailable',
+    });
+    expect(s.sql).not.toHaveBeenCalledWith('RELEASE SAVEPOINT email_update');
+    expect(s.mail.sendNotice).not.toHaveBeenCalled();
+  });
+  it('neither signs nor notifies when the new address was taken meanwhile', async () => {
+    const s = setup();
+    const original = s.sql.getMockImplementation()!;
+    s.sql.mockImplementation((text) =>
+      text.startsWith('UPDATE users')
+        ? Promise.reject(unique())
+        : original(text),
+    );
+    await expect(confirm(s)).rejects.toMatchObject({ code: 'email_taken' });
+    expect(s.tokens.issuePair).not.toHaveBeenCalled();
+    expect(s.mail.sendNotice).not.toHaveBeenCalled();
+    expect(s.challenges.consumeOutstanding).not.toHaveBeenCalledWith(
+      expect.anything(),
+      'login',
+      actor,
+      'replaced',
+    );
   });
 });
 

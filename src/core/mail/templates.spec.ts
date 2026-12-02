@@ -1,7 +1,9 @@
 import {
+  ACCOUNT_NOTICES,
   type ChallengeScenario,
   MAGIC_LINK_PATHS,
   renderChallengeMail,
+  renderNoticeMail,
 } from './templates';
 
 const FRONTEND = 'https://app.example.test';
@@ -79,5 +81,35 @@ describe('renderChallengeMail()', () => {
 
     expect(mail.html).toContain('&lt;b&gt;&quot;&amp;');
     expect(mail.html).not.toContain('<b>"&');
+  });
+});
+
+describe('renderNoticeMail() (issue #27, D85)', () => {
+  const AT = new Date('2026-12-02T10:15:30.123Z');
+
+  it.each(ACCOUNT_NOTICES)(
+    '%s: names the time in UTC and carries no link, code or address',
+    (notice) => {
+      const mail = renderNoticeMail(notice, AT);
+
+      expect(mail.template).toBe(`${notice}_notice`);
+      expect(mail.text).toContain('2026-12-02 10:15 UTC');
+      expect(mail.html).toContain('2026-12-02 10:15 UTC');
+      for (const body of [mail.subject, mail.text, mail.html]) {
+        expect(body).not.toMatch(/https?:\/\//);
+        expect(body).not.toMatch(/@/);
+        expect(body).not.toMatch(/\b\d{6}\b/);
+      }
+    },
+  );
+
+  it('tells the owner other sessions were signed out after a change', () => {
+    expect(renderNoticeMail('email_changed', AT).text).toMatch(/signed out/i);
+  });
+
+  it('tells the owner a request needs their new address to confirm', () => {
+    expect(renderNoticeMail('email_change_requested', AT).text).toMatch(
+      /requested/i,
+    );
   });
 });

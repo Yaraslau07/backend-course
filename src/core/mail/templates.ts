@@ -104,3 +104,54 @@ export function renderChallengeMail(
     ].join('\n'),
   };
 }
+
+/**
+ * Account notices: plain information for the owner, sent best effort (issue #27, D85). They hold no
+ * link, code or address, so a notice is useless to anyone else who reads it, and the new address
+ * is never shown to whoever holds the old mailbox.
+ */
+export const ACCOUNT_NOTICES = [
+  'email_change_requested',
+  'email_changed',
+] as const;
+export type AccountNotice = (typeof ACCOUNT_NOTICES)[number];
+
+const NOTICES: Record<AccountNotice, { subject: string; lines: string[] }> = {
+  email_change_requested: {
+    subject: 'A change of your email address was requested',
+    lines: [
+      'Someone signed in to your account requested a change of its email address to another one, with your password.',
+      'Nothing changes until the new address confirms it.',
+      'If this was not you, change your password and contact support.',
+    ],
+  },
+  email_changed: {
+    subject: 'Your email address was changed',
+    lines: [
+      'The email address of your account was changed. This address no longer receives its mail.',
+      'Every other session on the account was signed out.',
+      'If this was not you, contact support.',
+    ],
+  },
+};
+
+/** `YYYY-MM-DD HH:MM UTC`: the same for every reader, whatever their time zone. */
+function utcMinute(at: Date): string {
+  return `${at.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+}
+
+export function renderNoticeMail(
+  notice: AccountNotice,
+  at: Date,
+): RenderedMail {
+  const { subject, lines } = NOTICES[notice];
+  const when = `Time: ${utcMinute(at)}.`;
+  return {
+    template: `${notice}_notice`,
+    subject,
+    text: [...lines, '', when].join('\n'),
+    html: [...lines, when]
+      .map((line) => `<p>${escapeHtml(line)}</p>`)
+      .join('\n'),
+  };
+}

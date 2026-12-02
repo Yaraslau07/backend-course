@@ -82,10 +82,16 @@ A running list of what's still outstanding. Check it before assuming something i
 - **Before the bootstrap there is no `user` role,** so an activation assigns nothing; the bootstrap then gives `user` to every active user without roles.
 
 ## Authentication
-- **Sessions are stateless (spec 1.2):** a refresh token can't be revoked before its 30-day `exp`, and reuse after rotation isn't detected. Blocking or deleting the user is the only way to end a session early, because every token is checked against the user's current status.
+- **Sessions are revocable per user, not per token (D83):** no token is stored, so one refresh token can't be revoked on its own, and reuse after rotation isn't detected. Bumping `users.session_version` ends every session of that user at once; an email change and a block do this (D87), so an unblock doesn't bring old tokens back. Deleting the user ends them through the status check. Logout still only clears the cookies of the device that calls it.
+- **Tokens without `sv`** (signed before issue #27) read as version 0, so the deploy signs no one out. Once 30 days (the refresh lifetime) have passed since the deploy, the claim could be made required.
+- **Only an email change and a block bump the session version.** A future password change should bump it too.
+- **A refresh that races an email-change confirm** can answer last with cookies at the old version, signing the confirming client out (D87). It fails closed; the client signs in again.
 - **Key rotation:** `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` are single keys. Changing one signs everyone out of that kind of token; there is no key ring like the user-list cursor has.
 
 ## Email challenges
+- **Step-up only at the start (D84):** the password is asked when an email change or a deletion challenge starts. Resend and confirm rely on that, plus the mailed secret and the session; a deletion replay (`@Replay`) needs neither.
+- **Old-address notices are best effort (D85, D86):** they are sent after commit without delaying the response, and a mail failure is only logged (`email_change_notice`, `unavailable`, with the mail failure reason). An SMTP outage at that moment loses the notice; there is no outbox.
+- **No admin path to change an email (D85):** a user who lost their mailbox can't be moved to a new address through the API. Doing it in SQL must also bump `session_version` and consume the user's open `email_change` challenges.
 - `resend_cooldown` is a 429 like the spec says; email change and deletion reserve their five-emails/hour quotas in the challenge transaction.
 
 ## Mail
@@ -100,6 +106,8 @@ A running list of what's still outstanding. Check it before assuming something i
 
 ## Final audit (C20)
 - `npm audit --omit=dev` reports three moderate findings in typeorm's nested `glob`/`minimatch` (D80). Our own glob patterns are the only input; CI fails at `high`.
+- `cross-spawn` is overridden to 7.1.2 (D88) for a critical, Windows-only advisory. Drop the override once typeorm's dependency range resolves to a fixed version.
+- `fast-xml-parser` 5.12.0 has a moderate advisory (GHSA-7cfw-w2rf-f3jc: quadratic time in `XMLValidator`'s attribute scan). XML conversion validates user input with it, inside a worker bounded by the 30 s timeout (D67). 5.12.1 fixes it and is past the two-week buffer; upgrading it is a separate change.
 - XML text is trimmed on read, and a header-only CSV doesn't round-trip through XML (D70, D80).
 
 ## Testing

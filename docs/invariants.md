@@ -12,8 +12,10 @@ Rules that span several lessons. Every feature must follow them. They are distil
 | `deleting` | no | deletion accepted (immediate barrier) |
 | `deleted` | no | deletion worker after anonymization |
 
-- Every token (access and refresh) is accepted only for an existing `active` user, checked against the DB on each request.
-- Profile PATCH, photo replacement and clearing edit only `active`/`blocked` targets. Direct email/status needs `users@update_any` even for self; self email challenges remain self-only. No-op normalized writes leave `updated_at` unchanged.
+- Every token (access and refresh) is accepted only for an existing `active` user whose `session_version` equals the token's `sv`, checked against the DB on each request (D83).
+- Profile PATCH, photo replacement and clearing edit only `active`/`blocked` targets. PATCH takes `displayName` and, with `users@update_any` (even for self), `status`. **No one writes an email directly**, admins included: it changes only through the owner's password and a confirmed challenge (issue #27, D85). No-op normalized writes leave `updated_at` unchanged.
+- **Step-up (D84):** starting an email change or a deletion challenge needs the current password, checked by `StepUpAuth` before the transaction and re-checked under the user lock. A wrong one is `403 reauthentication_failed`; 5 failures per user in 15 minutes (`reauth_failures`, shared by both flows) give `429`.
+- **An email change and a block revoke sessions (D83, D87):** confirming an email change bumps `users.session_version` in the same savepoint, signs a new pair for the confirming client before commit, and sends a best-effort notice to the old address after commit (D85). A status change to `blocked` bumps it too, so an unblock doesn't bring old tokens back.
 - Login gives one `401 invalid_credentials` for: unknown email, wrong password, any status other than `active`.
 - An access or refresh failure gives one `401 invalid_session`. The DB being down gives `503`, never `401`.
 - Only an `active` user counts as a holder of `rbac@manage`. No operation may leave zero such users; that is a `409`.
@@ -39,7 +41,7 @@ Shared semantics. Each scenario has **its own HMAC key**.
 - OTP attempts: 5. **The 5th attempt is still checked** and can succeed. A wrong 5th gives `400` and consumes the challenge as `attempts_exhausted`; the next request gives `429`. Magic links have no counter.
 - Resend: at most once per 60 s from `last_sent_at` (`429` with the remaining seconds). It replaces `secret_hash`, resets `attempts` and restarts the TTL; the old secret stops working.
 - One outstanding challenge per user per scenario (partial unique index). A new one consumes the old as `replaced`.
-- `consumed_reason`: `confirmed`, `replaced`, `attempts_exhausted`, `user_inactive`, `admin_override`, `email_conflict`, `job_exists`.
+- `consumed_reason`: `confirmed`, `replaced`, `attempts_exhausted`, `user_inactive`, `admin_override` (no longer produced since admin email writes were removed, D85; kept in the enum), `email_conflict`, `job_exists`. `replaced` also marks the open `login` and `deletion` challenges an email change ends, since their secrets went to the old address (D86, D87).
 - All of this is `ChallengeEngine` (D38): the flow locks the user, the engine locks the challenge, refusals come back as an `Outcome` so counted attempts commit.
 - Mail goes through `MailService.sendChallenge()` (2 s limit). A failure is `MailUnavailableError` (a 503); flows catch it to add the safe fields below (D33).
 - Commit **before** SMTP. If SMTP fails after the commit, return `503` with `confirmationRequired`, `method`, the id and `retryAfterSeconds`, and keep the challenge. The secret is never in a response.
@@ -67,6 +69,7 @@ access cookie → current user is `active` → CSRF (cross-origin writes) → IP
 | 403 | `ownership_denied` | allowed type, not your resource |
 | 403 | `csrf_rejected` | cross-origin write without an exact Origin and `X-CSRF-Protection: 1` |
 | 403 | `self_confirmation_required` | admin `DELETE /users/{own id}` |
+| 403 | `reauthentication_failed` | the current password before an email change or deletion challenge is wrong (D84) |
 | 400 | `invalid_cursor` | any cursor problem, no details |
 | 400 | `invalid_file` | a conversion input is damaged, unsafe or doesn't fit the target (D68) |
 | 400 | `invalid_challenge` | challenge not found, expired, wrong secret, replaced, confirmed or consumed as `user_inactive` |
@@ -120,9 +123,9 @@ Error body shape: `{ statusCode, code, message, requestId }`, plus spec-mandated
 email (cleartext), password, password hash, OTP, magic-link token, HMAC, JWT, `Cookie` / `Set-Cookie`, keys, full URL or query string, full request body, full headers, `displayName`, `photo_key` or storage keys, file contents, the cursor payload, `q`, tombstone, and (for deletion events) `jobId` and the user ids.
 
 - An unknown email on login is logged as `pseudonymize(email)` (HMAC with `LOG_PSEUDONYM_HMAC_KEY`).
-- JWT failure categories: `missing`, `malformed`, `signature`, `expired`, `claims`, `token_use`, `user_inactive`.
+- JWT failure categories: `missing`, `malformed`, `signature`, `expired`, `claims`, `token_use`, `user_inactive`, and `revoked` for a token from an older session version (D83).
 - Every request has a `requestId` (UUID, echoed in `X-Request-Id`). The request log names the matched route pattern (`/users/:userId`), never the concrete path (D49).
-- 401, 403 and 503 log a category: `missing`, `malformed`, `signature`, `expired`, `claims`, `token_use`, `user_inactive`; `permission_denied`, `ownership_denied`, `csrf_rejected`; `users`, `rbac_version`, `rbac_snapshot`, `route_configuration`.
+- 401, 403 and 503 log a category: `missing`, `malformed`, `signature`, `expired`, `claims`, `token_use`, `user_inactive`, `revoked`; `permission_denied`, `ownership_denied`, `csrf_rejected`; `users`, `rbac_version`, `rbac_snapshot`, `route_configuration`.
 
 ## Keys (all different, each ≥ 32 random bytes, base64url)
 
@@ -140,7 +143,7 @@ email (cleartext), password, password hash, OTP, magic-link token, HMAC, JWT, `C
 - `access_token`: `HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=900`, no `Domain`.
 - `refresh_token`: `HttpOnly; Secure; SameSite=Strict; Path=/auth/refresh; Max-Age=2592000`, no `Domain`.
 - For a cross-site frontend: `SameSite=None; Secure`, switched on with `COOKIE_SAME_SITE=none` (D42). Tokens never appear in a body, a JS-readable header or a URL.
-- JWT: HS256 only, separate secrets, claims `sub iss aud iat exp token_use`, 30 s clock tolerance, no `jti`, roles or PII.
+- JWT: HS256 only, separate secrets, claims `sub iss aud iat exp token_use sv`, 30 s clock tolerance, no `jti`, roles or PII. `sv` is the user's session version; a token without it reads as 0 (D83).
 
 ## Background work
 

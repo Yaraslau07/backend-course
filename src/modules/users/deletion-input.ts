@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 
 import { AppException } from '@/core/errors/app.exception';
+import { stepUpPassword } from '@/modules/auth/step-up';
 
 /** 32 lowercase hex characters: an `Idempotency-Key` / `jobId` (spec 1.6 §1.3.2). */
 export const JOB_ID = /^[0-9a-f]{32}$/;
@@ -31,6 +32,22 @@ export function assertNoBody(
     headers['transfer-encoding'] !== undefined
   )
     throw new AppException('bad_request');
+}
+
+/**
+ * The deletion challenge's body: exactly `{ password }`, the current password (issue #27, D84).
+ * Spec 1.6 §1.3.1 had no body; the step-up replaces that, agreed as D82.
+ */
+export function deletionChallengeInput(raw: unknown): string {
+  if (
+    typeof raw !== 'object' ||
+    raw === null ||
+    Array.isArray(raw) ||
+    Object.keys(raw).length !== 1 ||
+    !Object.hasOwn(raw, 'password')
+  )
+    throw new AppException('bad_request');
+  return stepUpPassword((raw as { password: unknown }).password);
 }
 
 /** `deleted.<32 lowercase hex>@example.invalid`, random, never derived from the email (spec 1.6 §1.3.6). */

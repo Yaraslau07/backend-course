@@ -79,6 +79,12 @@ export const RATE_LIMIT_POLICIES = {
     windowSeconds: 3600,
     spec: '1.6 §1.6: deletion-challenge emails, 5 per user per hour',
   },
+  reauth_failures: {
+    by: 'custom',
+    limit: 5,
+    windowSeconds: 900,
+    spec: 'D84 (issue #27, agreed outside the specs, D82): failed step-up passwords before an email change or deletion challenge, 5 per user in 15 minutes, as login failures (1.2 §1.6)',
+  },
   deletion_status_ip: {
     by: 'ip',
     limit: 60,

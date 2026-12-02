@@ -6,11 +6,23 @@
 @challengeId = <challengeId-from-202>
 @jobId = <32-lowercase-hex>
 
-### Start self deletion: 202 with challengeId; the OTP is in Mailpit (localhost:8025)
+### Start self deletion with your current password: 202 with challengeId; the OTP is in Mailpit (localhost:8025)
 POST {{baseUrl}}/users/{{userId}}/deletion-challenge
+Content-Type: application/json
+
+{"password": "correct horse 1"}
+
+### A wrong current password: 403 reauthentication_failed, no challenge; no body: 400
+POST {{baseUrl}}/users/{{userId}}/deletion-challenge
+Content-Type: application/json
+
+{"password": "wrong horse 2"}
 
 ### A second one within 60 s: 429 resend_cooldown with retryAfterSeconds
 POST {{baseUrl}}/users/{{userId}}/deletion-challenge
+Content-Type: application/json
+
+{"password": "correct horse 1"}
 
 ### Resend after 60 s: 202, a new code; at most five deletion emails per hour
 POST {{baseUrl}}/users/{{userId}}/deletion-challenge/resend
@@ -18,8 +30,11 @@ Content-Type: application/json
 
 {"challengeId": "{{challengeId}}"}
 
-### Someone else's id: 403 before any lookup
+### Someone else's id: 403 before any lookup (and before the password is checked)
 POST {{baseUrl}}/users/{{targetUserId}}/deletion-challenge
+Content-Type: application/json
+
+{"password": "correct horse 1"}
 
 ### Confirm: 202 {jobId, status: queued, statusUrl}, expired access/refresh cookies, account deleting
 POST {{baseUrl}}/users/{{userId}}/deletion-confirm

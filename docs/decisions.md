@@ -602,3 +602,82 @@ Six auditors walked `task.md` lesson by lesson (about 350 requirements). No high
 - **Tests added** for what the task lists but no HTTP test proved: 503 when the user lookup fails (protected route, refresh, no cookie on a failed login signing), the last `rbac@manage` holder over PATCH and a role replacement and two holders removing each other at once, a PNG/JPEG over its limit, a list cursor at 15 minutes, a repeated eraser, and the request id on conversion logs.
 
 **Left as they are, by the author's choice:** the email's lowercase is enforced by the application, not by a database constraint; JSON integers beyond 2^53 lose precision and XML text is trimmed on read (D80). The guard-before-validation order, the rate limit before RBAC (D48, D50, D51), the 400 for content that doesn't match its extension (D70), the 415 for a non-multipart body, and the unconditional last-manager check (D78) are unchanged.
+
+## D82: Issue #27 amends specs 1.2, 1.5 and 1.6 (2026-12-02)
+
+Issue #27 found that a stolen session alone could change a user's email (and with it, every later login and recovery mail) or start deleting the account, and that an admin could write any user's email directly. The fix changes the contract the specs give, which the course allows "in agreement with the mentor"; the specs in `docs/specs/` stay verbatim. One PR (C21) carries all of it:
+
+| Spec | Literal text | Now |
+|---|---|---|
+| 1.5 §1.3.1 | admin PATCH may set `email` (consumed as `admin_override`) | `email` is not a PATCH field: 400 for everyone (D85) |
+| 1.5 §1.3.2 | `POST …/email-change` takes `newEmail` | `{ newEmail, password }` (D84) |
+| 1.6 §1.3.1 | `POST …/deletion-challenge` has no body | `{ password }` (D84) |
+| 1.2 §1.3.3 | claims `sub iss aud iat exp token_use` | plus `sv`, the session version (D83) |
+| 1.2 §1.3.4 | refresh is not denylisted; a copy stays valid until its `exp` | still no denylist, but a version bump ends every earlier token (D83) |
+
+The admin `DELETE /users/{id}` keeps its contract: it already needs `users@delete_any`, and the author chose not to ask for the admin's password there.
+
+## D83: Session versions make sessions revocable without storing them (2026-12-02)
+
+- **What:** `users.session_version integer NOT NULL DEFAULT 0` (`ck_users_session_version`, ≥ 0), signed into both JWTs as `sv`. The access check and refresh already read the user's row (`id, status`) on every request; they now also read `session_version` and refuse a token whose `sv` differs: `401 invalid_session`, log category `revoked`. No extra query, no token table, no `jti`, no denylist: the spec's "nothing is stored" holds per token.
+- **Why per user, not per token:** "sign out every other session" is what an email change needs, and it is one integer. Revoking a single refresh token would need a stored id per token, which spec 1.2 rules out.
+- **Access tokens too:** revoking only refresh would leave a stolen access cookie working for up to 15 minutes after the change. The access check already reads the row, so it costs nothing.
+- **Email change confirm** bumps the version in the same `UPDATE` as the email, inside the existing savepoint, and signs a new pair with the new version **before commit**, as login confirm does (D43): a signing failure rolls the change back and the code can be tried again. The controller sets the new cookies, so the confirming client stays signed in and every other session ends. A refused confirm (`email_conflict`) rolls back to the savepoint and changes no version.
+- **Deploy:** a token without `sv` reads as 0, the default, so nobody is signed out by the deploy, and the first bump revokes those tokens like any other. `sv` is a non-negative 32-bit integer; anything else is a `claims` failure.
+- **Login and refresh** sign with the version from the row they already read (login's lookup and the confirm's locked row; refresh's check).
+
+## D84: Step-up password before an email change or a deletion challenge (2026-12-02)
+
+- **Where:** `POST /users/{id}/email-change` (`{ newEmail, password }`) and `POST /users/{id}/deletion-challenge` (`{ password }`). Not on resend or confirm: the challenge was authorized at the start, and confirm also needs the mailed secret. Not on the deletion `@Replay` path, which must work without a session (D57).
+- **Order:** guard (session, CSRF, RBAC) → owner check (403 before anything else, as before) → body shape (400) → `StepUpAuth.verify()` → the flow's transaction. The password is checked **before** the transaction, so argon2 never runs under a row lock (D40). Inside the transaction, after the user lock, `assertCurrent()` checks that the stored hash is still the one verified: nothing changes passwords today, and it is one indexed comparison if something ever does.
+- **Wrong password: `403 reauthentication_failed`** (new code), not 401. The session is valid; a 401 would tell a client to refresh and retry (spec 1.3 §1.3.3), and `invalid_credentials` belongs to login. A user without a hash (only a deleted one) is a wrong password.
+- **Limit:** `reauth_failures`, 5 per user per 15 minutes, failure-only (D37): `consume()` before the hash, `release()` on success or on an undecided outcome (an outage). It is shared by both flows, so alternating them doesn't double the guesses. When it is used up, even the right password is `429` with `Retry-After`. Keyed by user, not IP: the attacker already holds the user's session.
+- **Quotas:** a refused password opens no transaction, so it uses none of the 5-per-hour email quotas and issues no challenge.
+- **Logs:** `step_up` events with `operation` and `result` (`success`, `failure`, `rate_limited`); the user id except for deletion operations (`logsIds()`, D62). Never the password; the e2e leak checks include it.
+- **Input:** the password is taken exactly as sent (never trimmed, D40), must be a non-empty string of at most 128 code points (the login maximum), and is otherwise not checked against the policy.
+
+## D85: No direct email writes; the old address is told (2026-12-02)
+
+- **Admin email writes are removed, not restricted** (author's choice over a separate permission, a verified admin flow or protecting privileged targets). `email` left the PATCH whitelist, so it is `400 bad_request` like any unknown field, for admins and for self, before permissions are checked (the body shape comes first, as before). The only way to change an address is the owner's password plus a confirmed challenge. `admin_override` stays in the `challenge_consumed_reason` enum (dropping a Postgres enum value needs a type rebuild) and is no longer produced. The audit interceptor still logs `email` as an attempted field name, which shows refused attempts.
+- **Notices to the current address, best effort** (author's choice over an outbox):
+  - `email_change_requested` after the challenge mail to the new address is sent, so the owner has the 10-minute challenge window to react;
+  - `email_changed` after the confirm commits, saying other sessions were signed out.
+  
+  Neither holds a link, a code or the new address (whoever reads the old mailbox learns nothing useful), and both state the time in UTC. A send failure is logged (`email_change_notice`, `unavailable`, never the address) and the request still succeeds: answering 503 after the change committed would make a client retry a done change. Resend sends no second warning.
+
+## D86: PR #28 review fixes (2026-12-02, amends D84, D85)
+
+`/code-review medium main...HEAD` on PR #28 raised two important findings and four nits; `/security-review` found nothing at the reporting bar.
+
+**Fixed:**
+- **Secrets mailed to the old address die with it.** Confirming an email change bumped the session version but left the user's open `login` and `deletion` challenges alone, and those were mailed to the old address. With login confirmation on, whoever held the old mailbox could still use a pending login code or link and get a fresh pair at the new version. The confirm now consumes both as `replaced` in the same savepoint (an `email_conflict` rolls that back too), so they answer `400 invalid_challenge`.
+- **Notices are not awaited** (amends D85). The response, which carries the new cookies on confirm, waited for SMTP up to the mail timeout while the old cookie was already revoked. `notify()` now runs without `await`; it catches its own failures and never rejects.
+- **The step-up slot is released exactly once** (amends D84). A failed release after a right password was retried in the `catch`, and a second release could drop another attempt's counted hit. The release now sits outside the `try`; if it fails, the slot stays used.
+- **A lost notice logs the mail failure reason** (`MailUnavailableError.reason`, the safe category of D34), not `error.name`, which was always `Error`.
+
+**Not changed:**
+- A login or refresh that reads the version just before an email change commits signs a pair with the old version; that session ends on its next request. It fails closed.
+- The password is checked before the in-transaction refusals (existing job, cooldown, quota), so such a request still costs one argon2 run. Those checks need the transaction and its locks, and argon2 must not run under them (D40, D84).
+
+## D87: Second review round on PR #28 (2026-12-02, amends D83, D85, D86)
+
+The re-run of `/code-review medium main...HEAD` found one issue that predates the PR and six nits; `/security-review` again found nothing at the reporting bar.
+
+**Fixed:**
+- **A block bumps the session version** (amends D83). Blocking ended sessions only through the status check, so an unblock brought back every token from before the block, a stolen 30-day refresh token included. The status `UPDATE` to `blocked` now also runs `session_version = session_version + 1`. Unblocking doesn't bump; the user signs in again. This predates the PR, but the session version made it a one-line fix.
+- **The "change requested" warning doesn't depend on the challenge mail** (amends D85). It was sent only after the challenge mail went through, but a challenge kept after an SMTP failure (503) can be resent and confirmed later, and resend sends no warning. It now goes out once the challenge is committed, whatever its own delivery does; a refused start (cooldown, quota, conflict) still sends none.
+- **A failed release doesn't fail a right password** (amends D86). The success-path `release()` is caught and logged (`step_up`, `release_failed`); the slot stays used, which only makes the limit stricter.
+
+**Documented, not changed:**
+- **Refresh racing an email-change confirm.** A refresh that read the version just before the confirm committed can answer after it and set cookies at the old version, which are revoked at once: the confirming client is signed out and signs in again. It fails closed, like the login race in D86. Locking the row in refresh would serialize every refresh behind writes to the user for a rare, harmless race.
+- **`replaced` also marks challenges ended by an email change.** The open `login` and `deletion` challenges consumed at confirm (D86) get `replaced`, though no newer challenge of their kind exists. Every refusal they produce (`400 invalid_challenge`) is the right one, and a dedicated value would need a rebuild of the `challenge_consumed_reason` enum. `docs/invariants.md` lists the reuse.
+
+**Left as they are:** the PATCH audit interceptor still names an attempted `email` field (D85: refused attempts stay visible); the test helper `accessFor()` signs at version 0, which is right for the fresh users it serves.
+
+## D88: cross-spawn overridden to 7.1.2 before its two-week buffer (2026-12-02, exception to D36)
+
+On 2026-11-28 a critical advisory (GHSA-ghv9-86vm-4v8m / CVE-2026-137199: command injection when spawning Windows batch files) hit `cross-spawn` ≤ 7.0.6, which typeorm pulls in through `glob → foreground-child`. Both `npm audit --audit-level=high` and the Trivy image scan fail on it, for `main` as much as for any branch.
+
+It isn't reachable here: the image is Linux, and glob uses `foreground-child` only in its CLI, which the app never runs. The fixed releases (7.1.0–7.1.2) were four days old, short of the two-week buffer D36 keeps against a compromised or broken release. The author chose to take the fix now rather than allow-list the advisory until the buffer passes: `package.json` has `"overrides": { "cross-spawn": "7.1.2" }`. 7.1.2 has the same three dependencies as 7.0.6 and no install script for registry installs. The override can go once typeorm's own range resolves to a fixed version.
+
+The rule stays: a security fix may skip the buffer only when the advisory fails CI, with a decision entry like this one.

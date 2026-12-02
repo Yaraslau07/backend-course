@@ -18,6 +18,7 @@ Conventions:
 | `display_name` | text, nullable | |
 | `photo_key` | text, nullable | opaque storage key |
 | `status` | `user_status` | `pending`, `active`, `blocked`, `deleting`, `deleted` |
+| `session_version` | integer, default 0 | signed into both JWTs as `sv`; a bump revokes every earlier token (issue #27, D83) |
 | `created_at`, `updated_at` | timestamptz(3) | |
 
 | Constraint | Rule | Spec |
@@ -26,6 +27,7 @@ Conventions:
 | `ck_users_email` | no leading or trailing whitespace of any kind, 3 to 254 characters | 1.0 |
 | `ck_users_display_name` | 1 to 80 code points | 1.5 |
 | `ck_users_deleted_state` | `password_hash` is null only when `deleted`; a `deleted` row has no name or photo | 1.6 |
+| `ck_users_session_version` | not negative | D83 |
 
 Lowercasing, NFC and control-character rules are applied by the application, not checked here: the database's notion of "lowercase" depends on collation and could disagree with the app's.
 

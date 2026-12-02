@@ -129,7 +129,10 @@ async function call(
 }
 
 const startChallenge = (actor: Actor, target = actor.id) =>
-  call('POST', `/users/${target}/deletion-challenge`, { actor });
+  call('POST', `/users/${target}/deletion-challenge`, {
+    actor,
+    body: { password: PASSWORD },
+  });
 const resend = (actor: Actor, challengeId: string) =>
   call('POST', `/users/${actor.id}/deletion-challenge/resend`, {
     actor,
@@ -301,7 +304,7 @@ describe('self deletion challenge (spec 1.6 §1.3.1)', () => {
     expect((await startChallenge(actor, randomUUID())).statusCode).toBe(403);
   });
 
-  it('401 without a session, 403 without users@delete, 400 with a body', async () => {
+  it('401 without a session, 403 without users@delete, 400 without exactly the password', async () => {
     const actor = await member();
     expect(
       (await call('POST', `/users/${actor.id}/deletion-challenge`)).statusCode,
@@ -311,12 +314,17 @@ describe('self deletion challenge (spec 1.6 §1.3.1)', () => {
     const denied = await startChallenge(reader);
     expect(denied.statusCode).toBe(403);
     expect(denied.json()).toMatchObject({ code: 'permission_denied' });
-    const withBody = await call(
-      'POST',
-      `/users/${actor.id}/deletion-challenge`,
-      { actor, body: { reason: 'x' } },
-    );
-    expect(withBody.statusCode).toBe(400);
+    for (const body of [
+      undefined,
+      { reason: 'x' },
+      { password: PASSWORD, reason: 'x' },
+    ]) {
+      const res = await call('POST', `/users/${actor.id}/deletion-challenge`, {
+        actor,
+        body,
+      });
+      expect(res.statusCode).toBe(400);
+    }
   });
 
   it('a second challenge within 60 s is 429 with the remaining time; after it, the old one is replaced', async () => {

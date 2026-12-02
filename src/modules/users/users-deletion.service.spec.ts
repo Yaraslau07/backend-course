@@ -12,6 +12,7 @@ import {
   ChallengeRejected,
 } from '@/modules/challenges/challenge-engine.service';
 import type { RbacAuthorizer } from '@/modules/rbac/rbac-authorizer';
+import type { StepUpAuth } from '@/modules/auth/step-up';
 
 import { UsersDeletionService } from './users-deletion.service';
 
@@ -19,6 +20,8 @@ const actor = '11111111-1111-4111-8111-111111111111';
 const other = '22222222-2222-4222-8222-222222222222';
 const challengeId = '33333333-3333-4333-8333-333333333333';
 const KEY = '0123456789abcdef0123456789abcdef';
+const PASSWORD = 'correct horse 1';
+const HASH = '$argon2id$current';
 const OTHER_KEY = 'fedcba9876543210fedcba9876543210';
 const job = (fields: Record<string, unknown> = {}) => ({
   id: KEY,
@@ -100,6 +103,10 @@ function setup() {
   };
   const limiter = { consume: jest.fn().mockResolvedValue({ allowed: true }) };
   const replays = new IdempotentReplays();
+  const stepUp = {
+    verify: jest.fn().mockResolvedValue(HASH),
+    assertCurrent: jest.fn().mockResolvedValue(undefined),
+  };
   const service = new UsersDeletionService(
     { query: sql, transaction, manager } as unknown as DataSource,
     { get: () => 'otp' } as unknown as ConfigService,
@@ -108,9 +115,20 @@ function setup() {
     challenges as unknown as ChallengeEngine,
     limiter as unknown as RateLimiter,
     replays,
+    stepUp as unknown as StepUpAuth,
   );
   service.onModuleInit();
-  return { service, state, sql, challenges, authorizer, limiter, replays };
+  return {
+    service,
+    state,
+    sql,
+    transaction,
+    challenges,
+    authorizer,
+    limiter,
+    replays,
+    stepUp,
+  };
 }
 type Setup = ReturnType<typeof setup>;
 
@@ -177,7 +195,9 @@ describe('UsersDeletionService (spec 1.6)', () => {
   describe('challenge', () => {
     it('issues a challenge, spends the email budget and mails the current address', async () => {
       const s = setup();
-      expect(await s.service.startChallenge(actor, actor)).toEqual({
+      expect(
+        await s.service.startChallenge(actor, actor, { password: PASSWORD }),
+      ).toEqual({
         challengeId,
       });
       expect(s.limiter.consume).toHaveBeenCalledWith(
@@ -193,33 +213,85 @@ describe('UsersDeletionService (spec 1.6)', () => {
 
     it('refuses someone else, an existing job, an inactive user and a spent budget', async () => {
       const s = setup();
-      expect(await codeOf(() => s.service.startChallenge(actor, other))).toBe(
-        'ownership_denied',
-      );
+      expect(
+        await codeOf(() =>
+          s.service.startChallenge(actor, other, { password: PASSWORD }),
+        ),
+      ).toBe('ownership_denied');
       s.state.forUser = job();
-      expect(await codeOf(() => s.service.startChallenge(actor, actor))).toBe(
-        'deletion_exists',
-      );
+      expect(
+        await codeOf(() =>
+          s.service.startChallenge(actor, actor, { password: PASSWORD }),
+        ),
+      ).toBe('deletion_exists');
       s.state.forUser = undefined;
       s.state.user = { id: actor, email: 'x', status: 'blocked' };
-      expect(await codeOf(() => s.service.startChallenge(actor, actor))).toBe(
-        'invalid_session',
-      );
+      expect(
+        await codeOf(() =>
+          s.service.startChallenge(actor, actor, { password: PASSWORD }),
+        ),
+      ).toBe('invalid_session');
       s.state.user = { id: actor, email: 'x', status: 'active' };
       s.limiter.consume.mockResolvedValueOnce({
         allowed: false,
         retryAfterSeconds: 10,
       });
-      expect(await codeOf(() => s.service.startChallenge(actor, actor))).toBe(
-        'too_many_requests',
-      );
+      expect(
+        await codeOf(() =>
+          s.service.startChallenge(actor, actor, { password: PASSWORD }),
+        ),
+      ).toBe('too_many_requests');
       s.challenges.issue.mockResolvedValueOnce({
         ok: false,
         error: new ChallengeRejected('resend_cooldown', 'cooldown'),
       });
-      expect(await codeOf(() => s.service.startChallenge(actor, actor))).toBe(
-        'resend_cooldown',
+      expect(
+        await codeOf(() =>
+          s.service.startChallenge(actor, actor, { password: PASSWORD }),
+        ),
+      ).toBe('resend_cooldown');
+      expect(s.challenges.deliver).not.toHaveBeenCalled();
+    });
+
+    it('checks the current password before the transaction and again under the user lock (issue #27)', async () => {
+      const s = setup();
+      await s.service.startChallenge(actor, actor, { password: PASSWORD });
+      expect(s.stepUp.verify).toHaveBeenCalledWith(
+        actor,
+        PASSWORD,
+        'UsersDeletion.challenge',
       );
+      expect(s.stepUp.verify.mock.invocationCallOrder[0]).toBeLessThan(
+        s.transaction.mock.invocationCallOrder[0],
+      );
+      expect(s.stepUp.assertCurrent).toHaveBeenCalledWith(
+        expect.anything(),
+        actor,
+        HASH,
+      );
+    });
+
+    it('refuses a wrong or missing password without a transaction, quota or mail', async () => {
+      const s = setup();
+      s.stepUp.verify.mockRejectedValue(
+        new AppException('reauthentication_failed'),
+      );
+      expect(
+        await codeOf(() =>
+          s.service.startChallenge(actor, actor, { password: 'wrong 1' }),
+        ),
+      ).toBe('reauthentication_failed');
+      expect(
+        await codeOf(() => s.service.startChallenge(actor, actor, undefined)),
+      ).toBe('bad_request');
+      expect(
+        await codeOf(() =>
+          s.service.startChallenge(actor, other, { password: PASSWORD }),
+        ),
+      ).toBe('ownership_denied');
+      expect(s.stepUp.verify).toHaveBeenCalledTimes(1);
+      expect(s.transaction).not.toHaveBeenCalled();
+      expect(s.limiter.consume).not.toHaveBeenCalled();
       expect(s.challenges.deliver).not.toHaveBeenCalled();
     });
 
@@ -257,9 +329,11 @@ describe('UsersDeletionService (spec 1.6)', () => {
     it('a user row that vanished is an invalid session', async () => {
       const s = setup();
       s.state.user = undefined;
-      expect(await codeOf(() => s.service.startChallenge(actor, actor))).toBe(
-        'invalid_session',
-      );
+      expect(
+        await codeOf(() =>
+          s.service.startChallenge(actor, actor, { password: PASSWORD }),
+        ),
+      ).toBe('invalid_session');
     });
   });
 
