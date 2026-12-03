@@ -93,8 +93,8 @@ export class TransformationService {
    * request away twice over (D102): before the upload is read, and again just before the
    * conversion, when a slot is taken for it; a user who already runs their share is turned away
    * the same way (429, D104). Uploads hold no slot, so a slow client can't block others; a refusal
-   * writes no history row, because no conversion started (D65), and gives back
-   * the conversion limits' hits the guard took, so a client that waits as told isn't then 429.
+   * writes no history row, because no conversion started (D65). A full pool also gives back the
+   * conversion limits' hits the guard took, so a client that waits as told isn't then 429 (D103).
    * Every conversion endpoint declares those limits (D101).
    */
   async handle(
@@ -142,11 +142,15 @@ export class TransformationService {
         ? 'conversion turned away: the pool is full'
         : 'conversion turned away: the user has conversions in progress',
     );
-    // Best effort: if the refund fails, the hit simply leaves its window on schedule.
-    await Promise.all([
-      this.limiter.release('conversion_user', [userId]),
-      this.limiter.release('conversion_ip', [request.ip]),
-    ]).catch(() => undefined);
+    // Only a full pool gives the hits back: the instance's capacity isn't the caller's doing. A
+    // user's own conversions in progress are, and refunding them would let one user upload without
+    // limit by sending many requests at once (D104, D106). Best effort: a failed refund just means
+    // the hit leaves its window on schedule.
+    if (reason === 'busy')
+      await Promise.all([
+        this.limiter.release('conversion_user', [userId]),
+        this.limiter.release('conversion_ip', [request.ip]),
+      ]).catch(() => undefined);
     return new AppException(
       reason === 'busy' ? 'conversion_busy' : 'conversions_in_progress',
       { retryAfterSeconds: BUSY_RETRY_AFTER_SECONDS },

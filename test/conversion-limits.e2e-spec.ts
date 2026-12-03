@@ -9,6 +9,7 @@ import { DataSource } from 'typeorm';
 
 import type { AppConfig } from '@/core/config/config.types';
 import { RbacPermissionSeeds } from '@/modules/rbac/permission-seeds';
+import { TransformationPool } from '@/modules/transformations/transformation-pool';
 
 import { ip } from './utils/auth';
 import { createTestApp } from './utils/create-test-app';
@@ -121,6 +122,15 @@ async function rowCount(app: NestFastifyApplication, userId: string) {
       { count: number }[]
     >(`SELECT count(*)::int AS count FROM transformations WHERE user_id = $1`, [userId]);
   return row.count;
+}
+
+/** Waits until `condition` holds (a request has really taken its slot), rather than sleeping. */
+async function until(condition: () => boolean, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('condition not reached');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 beforeAll(async () => {
@@ -264,8 +274,8 @@ describe('a full pool turns conversions away before they start (D102)', () => {
       actorWithRoles(app, ['user']),
     ]);
     const hang = probe(busy, 'hang');
-    // Let the hanging conversion take the slot.
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    const pool = app.get(TransformationPool);
+    await until(() => pool.check(waiting.id) === 'busy');
 
     const refused = await probe(waiting);
     expect(refused.statusCode).toBe(503);
@@ -300,8 +310,8 @@ describe("one user's share of the pool (D104) and the pending quota (D105)", () 
         TRANSFORMATION_WORKER_THREADS: '2',
         TRANSFORMATION_QUEUE_SIZE: '2',
         CONVERSION_MAX_CONCURRENT_PER_USER: '1',
-        // Two conversions per user: the refusal must give its hit back, or the last one is 429.
-        CONVERSION_RATE_LIMIT_USER_PER_MINUTE: '2',
+        // Three conversions per user: the hang, the refusal (counted, D106) and one more.
+        CONVERSION_RATE_LIMIT_USER_PER_MINUTE: '3',
         TRANSFORMATION_PENDING_MAX_BYTES_PER_USER: '10',
       },
     }));
@@ -324,13 +334,14 @@ describe("one user's share of the pool (D104) and the pending quota (D105)", () 
       { file: 'file', name: 'secret-input.probe', content: 'hello' },
     ]);
 
-  it('a second conversion of the same user is 429 conversions_in_progress, others are served', async () => {
+  it('a second conversion of the same user is 429 conversions_in_progress and still counted; others are served', async () => {
     const [first, other] = await Promise.all([
       actorWithRoles(app, ['user']),
       actorWithRoles(app, ['user']),
     ]);
     const hang = probe(first, { mode: 'hang' });
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    const pool = app.get(TransformationPool);
+    await until(() => pool.check(first.id) === 'user_busy');
 
     const refused = await probe(first);
     expect(refused.statusCode).toBe(429);
@@ -341,10 +352,12 @@ describe("one user's share of the pool (D104) and the pending quota (D105)", () 
     expect(served.statusCode).toBe(200);
 
     expect((await hang).statusCode).toBe(504);
-    // The hang's row only: the refusal wrote none, and gave back its rate-limit hit.
+    // The hang's row only: the refusal wrote none.
     expect(await rowCount(app, first.id)).toBe(1);
     const after = await probe(first);
     expect(after.statusCode).toBe(200);
+    // The refusal kept its rate-limit hit (D106): hang + refusal + this one use up all three.
+    expect((await probe(first)).statusCode).toBe(429);
 
     const line = logs
       .lines()

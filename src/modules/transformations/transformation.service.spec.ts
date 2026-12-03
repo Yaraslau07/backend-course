@@ -371,7 +371,7 @@ describe('TransformationService.handle(): admission (issue #24, D102)', () => {
     refunded(s);
   });
 
-  it("the user's own conversions in progress: 429 conversions_in_progress before the upload, refunded (D104)", async () => {
+  it("the user's own conversions in progress: 429 conversions_in_progress before the upload, not refunded (D104, D106)", async () => {
     const s = setup();
     s.pool.check.mockReturnValue('user_busy');
     const error = await refusal(() =>
@@ -381,7 +381,8 @@ describe('TransformationService.handle(): admission (issue #24, D102)', () => {
     expect(error.extras?.retryAfterSeconds).toBeGreaterThan(0);
     expect(s.pool.check).toHaveBeenCalledWith(USER);
     expect(read).not.toHaveBeenCalled();
-    refunded(s);
+    // The caller's own doing: the hits stay counted (D106).
+    expect(s.limiter.release).not.toHaveBeenCalled();
   });
 
   it("the user's share taken while uploading: 429, no conversion, no row, upload removed (D104)", async () => {
@@ -395,7 +396,7 @@ describe('TransformationService.handle(): admission (issue #24, D102)', () => {
     expect(s.run).not.toHaveBeenCalled();
     expect(s.query).not.toHaveBeenCalled();
     expect(s.remove).toHaveBeenCalledWith('/tmp/area/in');
-    refunded(s);
+    expect(s.limiter.release).not.toHaveBeenCalled();
   });
 
   it('a failed refund still answers conversion_busy', async () => {

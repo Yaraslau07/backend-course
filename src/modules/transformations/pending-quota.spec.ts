@@ -7,7 +7,13 @@ import { PendingQuota } from './pending-quota';
 const USER = '11111111-1111-4111-8111-111111111111';
 
 function setup(mine: string | number, total: string | number) {
-  const query = jest.fn().mockResolvedValue([{ mine, total }]);
+  const query = jest.fn((sql: string) =>
+    Promise.resolve(sql.startsWith('SET LOCAL') ? [] : [{ mine, total }]),
+  );
+  const transaction = jest.fn(
+    (work: (manager: { query: typeof query }) => Promise<unknown>) =>
+      work({ query }),
+  );
   const config = {
     get: (key: string) =>
       ({
@@ -16,17 +22,21 @@ function setup(mine: string | number, total: string | number) {
       })[key],
   };
   const quota = new PendingQuota(
-    { query } as unknown as DataSource,
+    { transaction } as unknown as DataSource,
     config as unknown as ConfigService,
   );
   return { quota, query };
 }
 
 describe('PendingQuota (issue #24, D105)', () => {
-  it("sums only pending copies, the user's and everyone's, in one query", async () => {
+  it("sums only pending copies, the user's and everyone's, in one query under a 2 s timeout", async () => {
     const s = setup('0', '0');
     await s.quota.allows(USER, 10);
-    const [sql, params] = s.query.mock.calls[0] as [string, unknown[]];
+    expect(s.query.mock.calls[0][0]).toBe(`SET LOCAL statement_timeout = '2s'`);
+    const [sql, params] = s.query.mock.calls[1] as unknown as [
+      string,
+      unknown[],
+    ];
     expect(sql).toContain("storage_status = 'pending'");
     expect(sql).toContain('output_size');
     expect(params).toEqual([USER]);
@@ -48,7 +58,11 @@ describe('PendingQuota (issue #24, D105)', () => {
 
   it('lets a database failure through for the caller to decide', async () => {
     const s = setup(0, 0);
-    s.query.mockRejectedValue(new Error('db down'));
+    s.query.mockImplementation((sql: string) =>
+      sql.startsWith('SET LOCAL')
+        ? Promise.resolve([])
+        : Promise.reject(new Error('db down')),
+    );
     await expect(s.quota.allows(USER, 1)).rejects.toThrow('db down');
   });
 });

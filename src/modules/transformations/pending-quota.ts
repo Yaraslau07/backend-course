@@ -16,20 +16,23 @@ export class PendingQuota {
   ) {}
 
   /**
-   * Whether one more copy of `bytes` fits. A database failure is thrown to the caller. Two
-   * conversions of one user finishing at once can both pass: the overshoot is bounded by the
-   * user's share of the pool (D104) times the largest result.
+   * Whether one more copy of `bytes` fits. A database failure or the 2 s timeout is thrown to the
+   * caller (the query runs while the user's conversion slot is held, so it must not hang). The
+   * check isn't atomic: conversions finishing at once can all pass it, so the per-user limit can be
+   * exceeded by the user's share (D104) times the largest result on each instance, and the total
+   * by every slot of every instance (D105).
    */
   async allows(userId: string, bytes: number): Promise<boolean> {
-    const [row] = await this.db.query<
-      { mine: string | number; total: string | number }[]
-    >(
-      `SELECT coalesce(sum(output_size) FILTER (WHERE user_id = $1), 0) AS mine,
-              coalesce(sum(output_size), 0) AS total
-         FROM transformations
-        WHERE storage_status = 'pending'`,
-      [userId],
-    );
+    const [row] = await this.db.transaction(async (manager) => {
+      await manager.query(`SET LOCAL statement_timeout = '2s'`);
+      return manager.query<{ mine: string | number; total: string | number }[]>(
+        `SELECT coalesce(sum(output_size) FILTER (WHERE user_id = $1), 0) AS mine,
+                coalesce(sum(output_size), 0) AS total
+           FROM transformations
+          WHERE storage_status = 'pending'`,
+        [userId],
+      );
+    });
     return (
       Number(row.mine) + bytes <=
         this.config.get('TRANSFORMATION_PENDING_MAX_BYTES_PER_USER') &&
