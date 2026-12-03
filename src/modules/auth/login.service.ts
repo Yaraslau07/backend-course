@@ -19,6 +19,7 @@ import {
 import type { LoginDto } from './dto/login.dto';
 import type { LoginConfirmDto } from './dto/login-confirm.dto';
 import type { LoginResendDto } from './dto/login-resend.dto';
+import { AuthSessions } from './auth-sessions';
 import { PasswordHasher } from './password-hasher';
 import { TokenService, type TokenPair } from './tokens/token.service';
 
@@ -60,6 +61,7 @@ export class LoginService implements OnModuleInit {
     private readonly tokens: TokenService,
     private readonly challenges: ChallengeEngine,
     private readonly limiter: RateLimiter,
+    private readonly sessions: AuthSessions,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -120,7 +122,15 @@ export class LoginService implements OnModuleInit {
     if (user.status !== 'active') this.refuseLogin('user_inactive', user.id);
 
     if (!this.config.get('LOGIN_EMAIL_CONFIRMATION_ENABLED')) {
-      const pair = this.tokens.issuePair(user.id, user.session_version);
+      // A new server-side session per login (D90), signed before commit: a signing failure
+      // leaves no session row behind.
+      const pair = await this.db.transaction(async (manager) =>
+        this.tokens.issuePair(
+          user.id,
+          user.session_version,
+          await this.sessions.create(manager, user.id),
+        ),
+      );
       this.event('login', 'success', { userId: user.id });
       return { kind: 'session', pair };
     }
@@ -150,9 +160,6 @@ export class LoginService implements OnModuleInit {
           userEligible: user?.status === 'active',
         });
         if (!checked.ok) return checked;
-        // Signed before the claim and the commit: if signing fails, the transaction rolls back and
-        // the same code can be tried again (spec 1.2 §1.3.2).
-        const pair = this.tokens.issuePair(userId, user!.session_version);
         if (
           !(await this.challenges.claim(
             manager,
@@ -166,6 +173,14 @@ export class LoginService implements OnModuleInit {
             error: new ChallengeRejected('invalid_challenge', 'claim_lost'),
           };
         }
+        // The session only after a won claim, so a lost race commits no session row (D94). Signed
+        // before the commit: if signing fails, the claim rolls back with it and the same code can be
+        // tried again (spec 1.2 §1.3.2).
+        const pair = this.tokens.issuePair(
+          userId,
+          user!.session_version,
+          await this.sessions.create(manager, userId),
+        );
         return { ok: true, value: { pair, id: checked.value.id } };
       },
     );

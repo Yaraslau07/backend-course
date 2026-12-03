@@ -190,12 +190,17 @@ export class UsersUpdateController {
     @CurrentUserId() actor: string,
     @Param('userId') target: string,
     @Body() body: unknown,
+    @Req() request: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ) {
+    // The guard's access check named the session (D90); without it the chain didn't run.
+    if (!request.authSessionId)
+      throw new AppException('authorization_unavailable');
     const { profile, pair } = await this.users.confirmEmail(
       actor,
       target,
       body,
+      request.authSessionId,
     );
     // The change bumped the session version, so the cookie this request came with no longer
     // works: replace both, the way login does (D83). Signed before commit, set after.

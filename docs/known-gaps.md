@@ -82,10 +82,15 @@ A running list of what's still outstanding. Check it before assuming something i
 - **Before the bootstrap there is no `user` role,** so an activation assigns nothing; the bootstrap then gives `user` to every active user without roles.
 
 ## Authentication
-- **Sessions are revocable per user, not per token (D83):** no token is stored, so one refresh token can't be revoked on its own, and reuse after rotation isn't detected. Bumping `users.session_version` ends every session of that user at once; an email change and a block do this (D87), so an unblock doesn't bring old tokens back. Deleting the user ends them through the status check. Logout still only clears the cookies of the device that calls it.
-- **Tokens without `sv`** (signed before issue #27) read as version 0, so the deploy signs no one out. Once 30 days (the refresh lifetime) have passed since the deploy, the claim could be made required.
+- **Sessions are revocable per device (D90–D92):** logout revokes its session, and a replayed refresh token revokes the session it belongs to. `users.session_version` still ends every session of a user at once (an email change and a block, D87). There is no "log out everywhere" endpoint or session list yet; both are small additions on top of `auth_sessions`.
+- **The reuse grace window (D91):** a spent refresh token used again within 10 s of its rotation is refused without revoking the session, so parallel tabs don't sign each other out. A thief who replays within those 10 s gets a 401 but doesn't end the owner's session; after them, any replay does.
+- **A stale pre-#26 refresh cookie** (`Path=/auth/refresh`) isn't expired by login, only by logout. A browser that kept one sends it first to `/auth/refresh` and gets `401` until it logs out once, for at most the 30 days the old cookie lives (D94).
+- **A lost parallel refresh is `401` like a dead session** (D91, D94). A client that answers it with a logout instead of retrying once revokes the session the other tab just renewed.
+- **Logout over its limit** (`logout_ip`, D95) clears the cookies but doesn't revoke the session; it is logged (`logout`, `rate_limited`), and the session ends at its own expiry.
+- **Logout during a database outage** clears the cookies but can't revoke the session; it is logged (`logout`, `unavailable`), and the session ends at its own expiry or the next replay.
+- **The access token is not rotated:** it stays valid for its 15 minutes unless its session is revoked or the user's version is bumped; every request checks both.
 - **Only an email change and a block bump the session version.** A future password change should bump it too.
-- **A refresh that races an email-change confirm** can answer last with cookies at the old version, signing the confirming client out (D87). It fails closed; the client signs in again.
+- **The refresh / email-change race of D87 is closed:** refresh now takes the user row `FOR SHARE`, so it waits for a confirm or a block and then sees the new version (D90).
 - **Key rotation:** `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` are single keys. Changing one signs everyone out of that kind of token; there is no key ring like the user-list cursor has.
 
 ## Email challenges

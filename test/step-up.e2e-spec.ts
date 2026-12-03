@@ -6,10 +6,10 @@ import { DataSource } from 'typeorm';
 import type { AppConfig } from '@/core/config/config.types';
 import { MailService } from '@/core/mail/mail.service';
 import { type JwtClaims, signJwt } from '@/modules/auth/tokens/jwt';
-import { TokenService } from '@/modules/auth/tokens/token.service';
 
-import { codeFrom, createUser, ip, PASSWORD } from './utils/auth';
+import { codeFrom, createUser, decodeJwt, ip, PASSWORD } from './utils/auth';
 import { createTestApp } from './utils/create-test-app';
+import { pairFor } from './utils/sessions';
 import { LogCapture } from './utils/log-capture';
 import { countMail, waitForMail, waitForMailCount } from './utils/mailpit';
 import { resetRateLimits } from './utils/rate-limits';
@@ -200,8 +200,7 @@ describe('step-up password (issue #27, D84)', () => {
 describe('an email change revokes other sessions (issue #27, D83)', () => {
   it('kills every earlier access and refresh token and hands the confirming client a new pair', async () => {
     const actor = await member();
-    const tokens = app.get(TokenService);
-    const otherDevice = tokens.issuePair(actor.id, 0);
+    const otherDevice = await pairFor(app, actor.id);
     const attempt = await begin(actor);
 
     const res = await confirmEmail(actor, actor.cookies, attempt);
@@ -243,9 +242,13 @@ describe('an email change revokes other sessions (issue #27, D83)', () => {
     ).toBe(true);
   });
 
-  it('reads a token signed before the claim existed as version 0', async () => {
+  it('reads a token without sv as version 0 (its session must still be live, D93)', async () => {
     const actor = await member();
     const now = Math.floor(Date.now() / 1000);
+    const { sid } = decodeJwt((await pairFor(app, actor.id)).access)
+      .payload as {
+      sid: string;
+    };
     const legacy = signJwt(
       {
         sub: actor.id,
@@ -254,6 +257,7 @@ describe('an email change revokes other sessions (issue #27, D83)', () => {
         iat: now,
         exp: now + 900,
         token_use: 'access',
+        sid,
       } as Omit<JwtClaims, 'sv'> as JwtClaims,
       config.JWT_ACCESS_SECRET,
     );
@@ -282,7 +286,7 @@ describe('a block ends sessions for good (D87)', () => {
   it('a refresh token from before a block does not work after the unblock', async () => {
     const actor = await member();
     const admin = await actorWithRoles(app, ['admin']);
-    const before = app.get(TokenService).issuePair(actor.id, 0);
+    const before = await pairFor(app, actor.id);
     const patch = (status: string) =>
       app.inject({
         method: 'PATCH',

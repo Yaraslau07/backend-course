@@ -20,6 +20,7 @@ import { TokenService } from './tokens/token.service';
  * test/session.e2e-spec.ts.
  */
 const USER = '3f2b8f0e-6a1d-4c8e-9a51-0d7f6b2c1e44';
+const SESSION = { id: '7d1c2b3a-4e5f-4a6b-8c7d-9e0f1a2b3c4d', generation: 0 };
 const values: Record<string, unknown> = {
   JWT_ACCESS_SECRET: randomBytes(32).toString('base64url'),
   JWT_REFRESH_SECRET: randomBytes(32).toString('base64url'),
@@ -80,7 +81,7 @@ describe('TokenService', () => {
   const tokens = new TokenService(config());
 
   it('signs a pair that verifies only as its own kind', () => {
-    const pair = tokens.issuePair(USER, 0);
+    const pair = tokens.issuePair(USER, 0, SESSION);
 
     expect(tokens.verify('access', pair.access)).toMatchObject({
       ok: true,
@@ -98,7 +99,7 @@ describe('TokenService', () => {
   });
 
   it("carries the user's session version in both tokens (issue #27, D83)", () => {
-    const pair = tokens.issuePair(USER, 4);
+    const pair = tokens.issuePair(USER, 4, SESSION);
 
     expect(tokens.verify('access', pair.access)).toMatchObject({
       ok: true,
@@ -115,9 +116,9 @@ describe('TokenService', () => {
       throw new Error('boom');
     });
 
-    expect(() => tokens.issuePair(USER, 0)).toThrow(AppException);
+    expect(() => tokens.issuePair(USER, 0, SESSION)).toThrow(AppException);
     try {
-      tokens.issuePair(USER, 0);
+      tokens.issuePair(USER, 0, SESSION);
     } catch (error) {
       expect((error as AppException).code).toBe('service_unavailable');
     }
@@ -149,7 +150,7 @@ describe('AuthCookies', () => {
           httpOnly: true,
           secure: true,
           sameSite: 'strict',
-          path: '/auth/refresh',
+          path: '/auth',
           maxAge: 2_592_000,
         },
       ],
@@ -169,7 +170,7 @@ describe('AuthCookies', () => {
     }
   });
 
-  it('clears both cookies with the same paths and attributes', () => {
+  it('clears both cookies with the same paths and attributes, and the refresh cookie at its old path too', () => {
     const { reply, setCookie } = fakeReply();
 
     new AuthCookies(config()).clear(reply);
@@ -186,6 +187,12 @@ describe('AuthCookies', () => {
         '',
         expect.objectContaining({ path: '/', maxAge: 0, httpOnly: true }),
       ],
+      [
+        'refresh_token',
+        '',
+        expect.objectContaining({ path: '/auth', maxAge: 0, httpOnly: true }),
+      ],
+      // Set before issue #26 with Path=/auth/refresh; a browser keeps it until cleared there (D92).
       [
         'refresh_token',
         '',
@@ -214,24 +221,70 @@ describe('AuthCookies', () => {
 describe('AccessAuthenticator', () => {
   const tokens = new TokenService(config());
   const cookies = new AuthCookies(config());
-  const access = () => tokens.issuePair(USER, 0).access;
+  const access = () => tokens.issuePair(USER, 0, SESSION).access;
 
   it('gives the user id of an active user and records it on the request', async () => {
     const request = requestWith({ access_token: access() });
 
     expect(
       await new AccessAuthenticator(
-        dbReturning([{ status: 'active', session_version: 0 }]).db,
+        dbReturning([
+          { status: 'active', session_version: 0, session_ok: true },
+        ]).db,
         tokens,
         cookies,
       ).authenticate(request),
     ).toBe(USER);
     expect(request.authUserId).toBe(USER);
+    expect(request.authSessionId).toBe(SESSION.id);
+  });
+
+  it.each<[string, unknown]>([
+    ['a revoked or expired session', false],
+    ['a missing session', null],
+  ])(
+    'answers %s with 401, logged as revoked (issue #26)',
+    async (_name, sessionOk) => {
+      const warn = jest.spyOn(Logger.prototype, 'warn');
+      const auth = new AccessAuthenticator(
+        dbReturning([
+          { status: 'active', session_version: 0, session_ok: sessionOk },
+        ]).db,
+        tokens,
+        cookies,
+      );
+      expect(
+        await codeOf(() =>
+          auth.authenticate(requestWith({ access_token: access() })),
+        ),
+      ).toBe('invalid_session');
+      expect((warn.mock.calls as unknown[][])[0][0]).toMatchObject({
+        category: 'revoked',
+      });
+    },
+  );
+
+  it('reads the user and the session in one query, bound to both ids', async () => {
+    const { db, query } = dbReturning([
+      { status: 'active', session_version: 0, session_ok: true },
+    ]);
+    await new AccessAuthenticator(db, tokens, cookies).authenticate(
+      requestWith({ access_token: access() }),
+    );
+    expect(query).toHaveBeenCalledTimes(1);
+    const [sql, params] = (
+      query.mock.calls as unknown as [string, unknown[]][]
+    )[0];
+    expect(sql).toContain('auth_sessions');
+    expect(params).toEqual([USER, SESSION.id]);
   });
 
   it.each<[string, unknown[]]>([
     ['an absent user', []],
-    ['a blocked user', [{ status: 'blocked', session_version: 0 }]],
+    [
+      'a blocked user',
+      [{ status: 'blocked', session_version: 0, session_ok: true }],
+    ],
   ])('answers %s with 401 invalid_session', async (_name, rows) => {
     const auth = new AccessAuthenticator(dbReturning(rows).db, tokens, cookies);
 
@@ -244,7 +297,7 @@ describe('AccessAuthenticator', () => {
 
   it('selects the session version with the status, in the one user read', async () => {
     const { db, query } = dbReturning([
-      { status: 'active', session_version: 0 },
+      { status: 'active', session_version: 0, session_ok: true },
     ]);
 
     await new AccessAuthenticator(db, tokens, cookies).authenticate(
@@ -259,7 +312,8 @@ describe('AccessAuthenticator', () => {
   it('answers a token from an older session version with 401, logged as revoked', async () => {
     const warn = jest.spyOn(Logger.prototype, 'warn');
     const auth = new AccessAuthenticator(
-      dbReturning([{ status: 'active', session_version: 1 }]).db,
+      dbReturning([{ status: 'active', session_version: 1, session_ok: true }])
+        .db,
       tokens,
       cookies,
     );
@@ -276,7 +330,7 @@ describe('AccessAuthenticator', () => {
 
   it('answers a bad token with 401 without touching the database', async () => {
     const { db, query } = dbReturning([
-      { status: 'active', session_version: 0 },
+      { status: 'active', session_version: 0, session_ok: true },
     ]);
     const auth = new AccessAuthenticator(db, tokens, cookies);
 
@@ -313,82 +367,6 @@ describe('AccessAuthenticator', () => {
   });
 });
 
-describe('SessionService', () => {
-  const tokens = new TokenService(config());
-  const refresh = () => tokens.issuePair(USER, 0).refresh;
-
-  it('signs a new pair for an active user', async () => {
-    const pair = await new SessionService(
-      dbReturning([{ status: 'active', session_version: 0 }]).db,
-      tokens,
-    ).refresh(refresh());
-
-    expect(tokens.verify('access', pair.access).ok).toBe(true);
-    expect(tokens.verify('refresh', pair.refresh).ok).toBe(true);
-  });
-
-  it.each<[string, string | undefined, unknown[]]>([
-    ['no token', undefined, [{ status: 'active', session_version: 0 }]],
-    ['an access token', 'access', [{ status: 'active', session_version: 0 }]],
-    [
-      'a deleting user',
-      'refresh',
-      [{ status: 'deleting', session_version: 0 }],
-    ],
-    ['an absent user', 'refresh', []],
-  ])('answers %s with 401 invalid_session', async (_name, kind, rows) => {
-    const pair = tokens.issuePair(USER, 0);
-    const token =
-      kind === undefined
-        ? undefined
-        : kind === 'access'
-          ? pair.access
-          : pair.refresh;
-
-    expect(
-      await codeOf(() =>
-        new SessionService(dbReturning(rows).db, tokens).refresh(token),
-      ),
-    ).toBe('invalid_session');
-  });
-
-  it('refuses a refresh token from an older session version (issue #27)', async () => {
-    const warn = jest.spyOn(Logger.prototype, 'warn');
-
-    expect(
-      await codeOf(() =>
-        new SessionService(
-          dbReturning([{ status: 'active', session_version: 2 }]).db,
-          tokens,
-        ).refresh(refresh()),
-      ),
-    ).toBe('invalid_session');
-    expect((warn.mock.calls as unknown[][])[0][0]).toMatchObject({
-      category: 'revoked',
-    });
-  });
-
-  it('signs the new pair with the current session version', async () => {
-    const current = tokens.issuePair(USER, 3).refresh;
-    const pair = await new SessionService(
-      dbReturning([{ status: 'active', session_version: 3 }]).db,
-      tokens,
-    ).refresh(current);
-
-    expect(tokens.verify('access', pair.access)).toMatchObject({
-      claims: { sv: 3 },
-    });
-  });
-
-  it('lets a database failure through for the error filter (503, not 401)', async () => {
-    const failure = new Error('ECONNREFUSED');
-
-    await expect(
-      new SessionService(dbReturning(failure).db, tokens).refresh(refresh()),
-    ).rejects.toBe(failure);
-  });
-});
-
 describe('LoginController', () => {
   const pair = { access: 'A', refresh: 'R' };
 
@@ -399,9 +377,10 @@ describe('LoginController', () => {
       resend: jest.fn().mockResolvedValue({ method: 'otp' }),
     } as unknown as LoginService;
     const refresh = jest.fn().mockResolvedValue(pair);
+    const logout = jest.fn().mockResolvedValue(undefined);
     const sessions = {
       refresh,
-      logout: jest.fn(),
+      logout,
     } as unknown as SessionService;
     const cookies = {
       set: jest.fn<void, [FastifyReply, unknown]>(),
@@ -416,6 +395,7 @@ describe('LoginController', () => {
       ),
       cookies,
       refresh,
+      logout,
     };
   }
 
@@ -457,12 +437,15 @@ describe('LoginController', () => {
       controller: c,
       cookies,
       refresh,
+      logout,
     } = controller({ kind: 'session', pair });
     const { reply } = fakeReply();
 
     await c.confirm({ attemptId: 'x', code: '123456' }, reply);
     await c.refresh(requestWith(), reply);
-    c.logout(reply);
+    await c.logout(requestWith(), reply);
+    // Revokes the session named by the cookies (issue #26); `read` returns 'R' for both here.
+    expect(logout).toHaveBeenCalledWith('203.0.113.1', 'R', 'R');
     expect(await c.resend({ attemptId: 'x' })).toEqual({ method: 'otp' });
 
     expect(cookies.set).toHaveBeenCalledTimes(2);

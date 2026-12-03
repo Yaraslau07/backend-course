@@ -24,6 +24,7 @@ import {
 } from '@/modules/storage/object-storage';
 import { MailService, MailUnavailableError } from '@/core/mail/mail.service';
 import { StepUpAuth } from '@/modules/auth/step-up';
+import { AuthSessions } from '@/modules/auth/auth-sessions';
 import {
   TokenService,
   type TokenPair,
@@ -58,6 +59,7 @@ export class UsersUpdateService {
     private readonly stepUp: StepUpAuth,
     private readonly tokens: TokenService,
     private readonly mail: MailService,
+    private readonly sessions: AuthSessions,
   ) {}
 
   async patch(
@@ -233,6 +235,7 @@ export class UsersUpdateService {
     actor: string,
     target: string,
     raw: unknown,
+    sessionId: string,
   ): Promise<{ profile: SafeProfile; pair: TokenPair }> {
     this.self(actor, target);
     const input = challengeInput(raw);
@@ -279,8 +282,28 @@ export class UsersUpdateService {
               actor,
               'replaced',
             );
+          // The confirming device keeps its session (D90): one rotation step on, at the new
+          // version. If the session ended meanwhile (logout elsewhere, reuse), nothing changes:
+          // the savepoint rolls back and the refusal is returned, so it is logged (D95).
+          const session = await this.sessions.advance(
+            manager,
+            actor,
+            sessionId,
+          );
+          if (!session) {
+            await manager.query('ROLLBACK TO SAVEPOINT email_update');
+            await manager.query('RELEASE SAVEPOINT email_update');
+            return {
+              ok: false,
+              error: new ChallengeRejected('invalid_session', 'session_ended'),
+            };
+          }
           // Before commit: a signing failure (503) rolls the change back and the code stays usable.
-          const pair = this.tokens.issuePair(actor, updated.session_version);
+          const pair = this.tokens.issuePair(
+            actor,
+            updated.session_version,
+            session,
+          );
           await manager.query('RELEASE SAVEPOINT email_update');
           return {
             ok: true,
@@ -313,7 +336,9 @@ export class UsersUpdateService {
         event: 'email_change_confirm',
         actorUserId: actor,
         result: outcome.ok ? 'success' : 'refused',
-        ...(outcome.ok ? { sessionsRevoked: true } : {}),
+        ...(outcome.ok
+          ? { sessionsRevoked: true }
+          : { reason: outcome.error.reason }),
       },
       'email confirmation finished',
     );

@@ -871,6 +871,8 @@ describe('deletion worker and anonymization (spec 1.6 §1.3.5, §1.3.6)', () => 
       'login_challenges',
       'email_change_challenges',
       'deletion_challenges',
+      // The user's sessions go with the account (issue #26, D90); member() created one.
+      'auth_sessions',
     ]) {
       const rows = await db.query<unknown[]>(
         `SELECT 1 FROM ${table} WHERE user_id = $1`,

@@ -115,12 +115,17 @@ describe('Login without confirmation (e2e)', () => {
     const access = decodeJwt(res.cookies.get('access_token')!.value);
     const refresh = decodeJwt(res.cookies.get('refresh_token')!.value);
 
+    // `sv`: the user's session version (D83). `sid`: the server-side session; the refresh token
+    // also carries `gen`, its rotation step (issue #26, D90).
+    const base = ['aud', 'exp', 'iat', 'iss', 'sub', 'sv', 'sid', 'token_use'];
+    expect(Object.keys(access.payload).sort()).toEqual([...base].sort());
+    expect(Object.keys(refresh.payload).sort()).toEqual(
+      [...base, 'gen'].sort(),
+    );
+    expect(refresh.payload.gen).toBe(0);
+    expect(access.payload.sid).toBe(refresh.payload.sid);
     for (const token of [access, refresh]) {
       expect(token.header).toEqual({ alg: 'HS256', typ: 'JWT' });
-      expect(Object.keys(token.payload).sort()).toEqual(
-        // `sv`: the user's session version, so an email change can revoke sessions (D83).
-        ['aud', 'exp', 'iat', 'iss', 'sub', 'sv', 'token_use'].sort(),
-      );
       expect(token.payload.sv).toBe(0);
       expect(token.payload).toMatchObject({
         sub: user.id,
@@ -152,7 +157,8 @@ describe('Login without confirmation (e2e)', () => {
 
     expect(access.attributes.get('path')).toBe('/');
     expect(access.attributes.get('max-age')).toBe('900');
-    expect(refresh.attributes.get('path')).toBe('/auth/refresh');
+    // `/auth`, so logout receives it too (issue #26, D92).
+    expect(refresh.attributes.get('path')).toBe('/auth');
     expect(refresh.attributes.get('max-age')).toBe('2592000');
     for (const cookie of [access, refresh]) {
       expect(cookie.attributes.has('httponly')).toBe(true);

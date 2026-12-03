@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import { DataSource, QueryFailedError, QueryRunner } from 'typeorm';
 
 import { createTestDataSource } from './utils/test-data-source';
@@ -889,6 +891,40 @@ describe('Part 1 database schema (e2e)', () => {
     });
   });
 
+  describe('auth_sessions (issue #26, D90)', () => {
+    const insert = async (userId: string, extra = '', values: unknown[] = []) =>
+      violation(
+        `INSERT INTO auth_sessions (user_id, expires_at${extra ? `, ${extra}` : ''})
+         VALUES ($1, now() + interval '1 day'${values.map((_, i) => `, $${i + 2}`).join('')})`,
+        [userId, ...values],
+      );
+
+    it('belongs to an existing user', async () => {
+      expect(await insert(randomUUID())).toEqual({
+        code: FOREIGN_KEY,
+        constraint: 'fk_auth_sessions_user',
+      });
+    });
+
+    it('refuses a negative generation', async () => {
+      expect(
+        await insert(await createUser(), 'refresh_generation', [-1]),
+      ).toEqual({ code: CHECK, constraint: 'ck_auth_sessions_generation' });
+    });
+
+    it('sets revoked_at and revoked_reason together', async () => {
+      const id = await createUser();
+      expect(await insert(id, 'revoked_at', [new Date()])).toEqual({
+        code: CHECK,
+        constraint: 'ck_auth_sessions_revoked',
+      });
+      expect(await insert(id, 'revoked_reason', ['logout'])).toEqual({
+        code: CHECK,
+        constraint: 'ck_auth_sessions_revoked',
+      });
+    });
+  });
+
   describe('indexes', () => {
     it.each([
       [
@@ -925,6 +961,9 @@ describe('Part 1 database schema (e2e)', () => {
         '(user_id)',
       ],
       ['idx_deletion_challenges_user', 'deletion_challenges', '(user_id)'],
+      ['idx_auth_sessions_user_id', 'auth_sessions', '(user_id)'],
+      ['idx_auth_sessions_expires_at', 'auth_sessions', '(expires_at)'],
+      ['idx_auth_sessions_revoked_at', 'auth_sessions', '(revoked_at)'],
     ])('%s covers %s %s', async (name, table, columns) => {
       const [index] = await rows<{ indexdef: string }>(
         `SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = $1 AND indexname = $2`,

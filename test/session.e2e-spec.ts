@@ -8,6 +8,7 @@ import {
   createUser,
   decodeJwt,
   ip,
+  parseSetCookies,
   PASSWORD,
   send,
   setStatus,
@@ -73,11 +74,14 @@ describe('Sessions (e2e)', () => {
     };
   }
 
+  /** A random session id: a token for a session that doesn't exist (issue #26). */
+  const NO_SESSION = { sid: randomUUID(), gen: 0 };
   const claims = (
     sub: string,
     use: 'access' | 'refresh',
     iat: number,
     ttl: number,
+    session: { sid: string; gen: number } = NO_SESSION,
   ) => ({
     sub,
     iss: config.JWT_ISSUER,
@@ -85,7 +89,17 @@ describe('Sessions (e2e)', () => {
     iat,
     exp: iat + ttl,
     token_use: use,
+    sid: session.sid,
+    ...(use === 'refresh' ? { gen: session.gen } : {}),
   });
+  /** The session a real refresh token names. */
+  const sessionOf = (refresh: string) => {
+    const { sid, gen } = decodeJwt(refresh).payload as {
+      sid: string;
+      gen: number;
+    };
+    return { sid, gen };
+  };
 
   describe('POST /auth/refresh', () => {
     it('gives a new pair for a valid refresh cookie: 204, no body', async () => {
@@ -110,26 +124,26 @@ describe('Sessions (e2e)', () => {
         token_use: 'refresh',
       });
       expect(access.attributes.get('max-age')).toBe('900');
-      expect(next.attributes.get('path')).toBe('/auth/refresh');
+      // `/auth`, so the cookie also reaches logout (issue #26, D92).
+      expect(next.attributes.get('path')).toBe('/auth');
       expect(next.attributes.get('max-age')).toBe('2592000');
     });
 
-    it('does not revoke the used refresh token: it keeps working until its exp', async () => {
+    it('rotates: a used refresh token is refused (the full reuse rules are in session-rotation)', async () => {
       const { refresh } = await signIn();
 
       const first = await send(app, '/auth/refresh', {
         cookies: { refresh_token: refresh },
       });
+      expect(first.status).toBe(204);
+      remember(first.cookies.get('access_token')!.value);
+      remember(first.cookies.get('refresh_token')!.value);
+
       const second = await send(app, '/auth/refresh', {
         cookies: { refresh_token: refresh },
       });
-
-      expect(first.status).toBe(204);
-      expect(second.status).toBe(204);
-      for (const res of [first, second]) {
-        remember(res.cookies.get('access_token')!.value);
-        remember(res.cookies.get('refresh_token')!.value);
-      }
+      expect(second.status).toBe(401);
+      expect(second.cookies.size).toBe(0);
     });
 
     it('reads the refresh token from the cookie only: body, header and query are ignored', async () => {
@@ -214,10 +228,10 @@ describe('Sessions (e2e)', () => {
     });
 
     it('accepts a refresh token that expired less than 30 s ago (clock tolerance)', async () => {
-      const { user } = await signIn();
+      const { user, refresh } = await signIn();
       const now = Math.floor(Date.now() / 1000);
       const token = sign(
-        claims(user.id, 'refresh', now - 100, 85),
+        claims(user.id, 'refresh', now - 100, 85, sessionOf(refresh)),
         config.JWT_REFRESH_SECRET,
       );
 
@@ -261,13 +275,23 @@ describe('Sessions (e2e)', () => {
     function expectCleared(res: Awaited<ReturnType<typeof send>>) {
       expect(res.status).toBe(204);
       expect(res.raw).toBe('');
-      const access = res.cookies.get('access_token')!;
-      const refresh = res.cookies.get('refresh_token')!;
+      // Three Set-Cookie headers: access at `/`, refresh at `/auth`, and refresh at its pre-#26
+      // path `/auth/refresh`, so a browser drops whichever one it holds (D92).
+      const header = res.headers['set-cookie'];
+      const list = Array.isArray(header) ? header : [String(header)];
+      const cookies = list.map((raw) => parseSetCookies(raw));
+      const named = (name: string) =>
+        cookies.flatMap((map) => (map.has(name) ? [map.get(name)!] : []));
+      const [access] = named('access_token');
+      const refreshes = named('refresh_token');
       expect(access.value).toBe('');
-      expect(refresh.value).toBe('');
       expect(access.attributes.get('path')).toBe('/');
-      expect(refresh.attributes.get('path')).toBe('/auth/refresh');
-      for (const cookie of [access, refresh]) {
+      expect(refreshes.map((c) => c.attributes.get('path')).sort()).toEqual([
+        '/auth',
+        '/auth/refresh',
+      ]);
+      for (const cookie of [access, ...refreshes]) {
+        expect(cookie.value).toBe('');
         expect(cookie.attributes.get('max-age')).toBe('0');
         expect(cookie.attributes.has('httponly')).toBe(true);
         expect(cookie.attributes.get('samesite')).toBe('Strict');
@@ -309,6 +333,36 @@ describe('Sessions (e2e)', () => {
           headers: { origin: config.CORS_ORIGINS[0], 'x-csrf-protection': '1' },
         }),
       );
+    });
+
+    it('over 30 revocations per IP per minute, still answers 204 and clears the cookies, but leaves the session to expire (D95)', async () => {
+      const from = ip();
+      for (let i = 0; i < 30; i++) {
+        const { access, refresh } = await signIn();
+        expect(
+          (
+            await send(app, '/auth/logout', {
+              remoteAddress: from,
+              cookies: { access_token: access, refresh_token: refresh },
+            })
+          ).status,
+        ).toBe(204);
+      }
+      const { access, refresh } = await signIn();
+      const res = await send(app, '/auth/logout', {
+        remoteAddress: from,
+        cookies: { access_token: access, refresh_token: refresh },
+      });
+
+      expectCleared(res);
+      // Not revoked: the limit only stops the database write.
+      expect(
+        (
+          await send(app, '/auth/refresh', {
+            cookies: { refresh_token: refresh },
+          })
+        ).status,
+      ).toBe(204);
     });
   });
 

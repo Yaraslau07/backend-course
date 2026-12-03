@@ -3,6 +3,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@/core/config/config.service';
 import { AppException } from '@/core/errors/app.exception';
 
+import type { SessionRef } from '../auth-sessions';
 import { type JwtVerification, signJwt, type TokenUse, verifyJwt } from './jwt';
 
 /** Spec 1.2: access lives 15 minutes, refresh 30 days; the cookies' Max-Age matches. */
@@ -31,7 +32,11 @@ export class TokenService {
    * D83), or `503 service_unavailable` if either can't be signed: the caller sets cookies only
    * after this returns, so a failure never sends half a pair.
    */
-  issuePair(userId: string, sessionVersion: number): TokenPair {
+  issuePair(
+    userId: string,
+    sessionVersion: number,
+    session: SessionRef,
+  ): TokenPair {
     const iat = nowSeconds();
     const base = {
       sub: userId,
@@ -39,6 +44,7 @@ export class TokenService {
       aud: this.config.get('JWT_AUDIENCE'),
       iat,
       sv: sessionVersion,
+      sid: session.id,
     };
     try {
       return {
@@ -47,7 +53,12 @@ export class TokenService {
           this.config.get('JWT_ACCESS_SECRET'),
         ),
         refresh: signJwt(
-          { ...base, exp: iat + REFRESH_TTL_SECONDS, token_use: 'refresh' },
+          {
+            ...base,
+            exp: iat + REFRESH_TTL_SECONDS,
+            token_use: 'refresh',
+            gen: session.generation,
+          },
           this.config.get('JWT_REFRESH_SECRET'),
         ),
       };
@@ -64,7 +75,11 @@ export class TokenService {
     }
   }
 
-  verify(use: TokenUse, token: string | undefined): JwtVerification {
+  verify(
+    use: TokenUse,
+    token: string | undefined,
+    options: { ignoreExpiry?: boolean } = {},
+  ): JwtVerification {
     return verifyJwt(
       token,
       this.config.get(
@@ -75,6 +90,7 @@ export class TokenService {
         audience: this.config.get('JWT_AUDIENCE'),
         use,
         now: nowSeconds(),
+        ignoreExpiry: options.ignoreExpiry,
       },
     );
   }

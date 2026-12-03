@@ -13,6 +13,7 @@ import { MailService, MailUnavailableError } from '@/core/mail/mail.service';
 import { Logger } from '@nestjs/common';
 import { StepUpAuth } from '@/modules/auth/step-up';
 import { TokenService } from '@/modules/auth/tokens/token.service';
+import { AuthSessions } from '@/modules/auth/auth-sessions';
 import { UsersUpdateService } from './users-update.service';
 import { PhotoNormalizer } from './photo-normalizer';
 import type { ProfileRow } from './safe-profile';
@@ -32,6 +33,7 @@ const row: ProfileRow = {
 const PASSWORD = 'correct horse 1';
 const HASH = '$argon2id$current';
 const PAIR = { access: 'a.b.c', refresh: 'd.e.f' };
+const SID = '7d1c2b3a-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
 const issued = {
   id: challengeId,
   method: 'otp',
@@ -99,6 +101,9 @@ function setup() {
   };
   const tokens = { issuePair: jest.fn().mockReturnValue(PAIR) };
   const mail = { sendNotice: jest.fn().mockResolvedValue(undefined) };
+  const sessions = {
+    advance: jest.fn().mockResolvedValue({ id: SID, generation: 5 }),
+  };
   const service = new UsersUpdateService(
     { query: sql, transaction } as unknown as DataSource,
     {
@@ -114,6 +119,7 @@ function setup() {
     stepUp as unknown as StepUpAuth,
     tokens as unknown as TokenService,
     mail as unknown as MailService,
+    sessions as unknown as AuthSessions,
   );
   return {
     service,
@@ -129,12 +135,13 @@ function setup() {
     stepUp,
     tokens,
     mail,
+    sessions,
   };
 }
 const start = (s: ReturnType<typeof setup>, newEmail = 'new@example.com') =>
   s.service.startEmail(actor, actor, { newEmail, password: PASSWORD });
 const confirm = (s: ReturnType<typeof setup>) =>
-  s.service.confirmEmail(actor, actor, { challengeId, code: '123456' });
+  s.service.confirmEmail(actor, actor, { challengeId, code: '123456' }, SID);
 const file = () =>
   Promise.resolve({ bytes: Buffer.from('encoded'), mime: 'image/png' });
 const unique = () =>
@@ -476,7 +483,16 @@ describe('step-up and notices for email change (issue #27)', () => {
     )!;
     expect(update[0]).toContain('session_version = session_version + 1');
     expect(update[0]).toContain('session_version');
-    expect(s.tokens.issuePair).toHaveBeenCalledWith(actor, 1);
+    // The confirming device keeps its session: one generation on, at the new version (D90).
+    expect(s.sessions.advance).toHaveBeenCalledWith(
+      expect.objectContaining({ query: s.sql }),
+      actor,
+      SID,
+    );
+    expect(s.tokens.issuePair).toHaveBeenCalledWith(actor, 1, {
+      id: SID,
+      generation: 5,
+    });
     expect(s.mail.sendNotice).toHaveBeenCalledWith(row.email, 'email_changed');
     expect(s.mail.sendNotice.mock.invocationCallOrder[0]).toBeGreaterThan(
       s.transaction.mock.invocationCallOrder[0],
@@ -528,6 +544,21 @@ describe('step-up and notices for email change (issue #27)', () => {
     });
     expect(JSON.stringify(entry)).not.toContain(row.email);
     warn.mockRestore();
+  });
+  it('rolls the change back and logs the refusal when the calling session is gone by the time of the confirm (D95)', async () => {
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    const s = setup();
+    s.sessions.advance.mockResolvedValue(null);
+    await expect(confirm(s)).rejects.toMatchObject({ code: 'invalid_session' });
+    expect(s.tokens.issuePair).not.toHaveBeenCalled();
+    expect(s.sql).toHaveBeenCalledWith('ROLLBACK TO SAVEPOINT email_update');
+    expect(s.mail.sendNotice).not.toHaveBeenCalled();
+    const entry = (log.mock.calls as unknown[][]).find(
+      ([fields]) =>
+        (fields as { event?: string }).event === 'email_change_confirm',
+    )?.[0];
+    expect(entry).toMatchObject({ result: 'refused', reason: 'session_ended' });
+    log.mockRestore();
   });
   it('still answers the change when the notice cannot be sent', async () => {
     const s = setup();

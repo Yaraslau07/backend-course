@@ -13,6 +13,7 @@ const SECRET = randomBytes(32).toString('base64url');
 const OTHER = randomBytes(32).toString('base64url');
 const NOW = 1_800_000_000;
 const SUB = '3f2b8f0e-6a1d-4c8e-9a51-0d7f6b2c1e44';
+const SID = '7d1c2b3a-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
 
 const claims = (overrides: Partial<JwtClaims> = {}): JwtClaims => ({
   sub: SUB,
@@ -22,8 +23,12 @@ const claims = (overrides: Partial<JwtClaims> = {}): JwtClaims => ({
   exp: NOW + 900,
   token_use: 'access',
   sv: 0,
+  sid: SID,
   ...overrides,
 });
+/** A refresh token's claims: the session's generation too (issue #26, D90). */
+const refreshClaims = (overrides: Partial<JwtClaims> = {}): JwtClaims =>
+  claims({ token_use: 'refresh', gen: 0, ...overrides });
 
 const expected = (
   overrides: Partial<JwtExpectations> = {},
@@ -231,6 +236,72 @@ describe('verifyJwt()', () => {
       failure: 'token_use',
     });
   });
+  describe('the session claims (issue #26, D90)', () => {
+    it('signs and returns sid on an access token and sid + gen on a refresh token', () => {
+      expect(verifyJwt(signJwt(claims(), SECRET), SECRET, expected())).toEqual({
+        ok: true,
+        claims: claims(),
+      });
+      expect(
+        verifyJwt(
+          signJwt(refreshClaims({ gen: 3 }), SECRET),
+          SECRET,
+          expected({ use: 'refresh' }),
+        ),
+      ).toEqual({ ok: true, claims: refreshClaims({ gen: 3 }) });
+    });
+
+    it.each<[string, unknown]>([
+      ['missing', undefined],
+      ['not a uuid', 'session-1'],
+      ['an uppercase uuid', SID.toUpperCase()],
+      ['a number', 7],
+    ])('reports a sid that is %s as a claims failure', (_name, sid) => {
+      const payload: Record<string, unknown> = { ...claims(), sid };
+      if (sid === undefined) delete payload.sid;
+      expect(verifyJwt(forge(HEADER, payload), SECRET, expected())).toEqual({
+        ok: false,
+        failure: 'claims',
+      });
+    });
+
+    it.each<[string, unknown]>([
+      ['missing', undefined],
+      ['negative', -1],
+      ['a fraction', 0.5],
+      ['a string', '1'],
+      ['beyond 2^31 - 1', 2 ** 31],
+    ])('reports a refresh gen that is %s as a claims failure', (_name, gen) => {
+      const payload: Record<string, unknown> = { ...refreshClaims(), gen };
+      if (gen === undefined) delete payload.gen;
+      expect(
+        verifyJwt(forge(HEADER, payload), SECRET, expected({ use: 'refresh' })),
+      ).toEqual({ ok: false, failure: 'claims' });
+    });
+
+    it('refuses an access token that carries a gen (exact claims only)', () => {
+      expect(
+        verifyJwt(forge(HEADER, { ...claims(), gen: 0 }), SECRET, expected()),
+      ).toEqual({ ok: false, failure: 'claims' });
+    });
+
+    it('accepts an expired token only when asked to, for logout', () => {
+      const old = signJwt(claims({ iat: NOW - 4000, exp: NOW - 3100 }), SECRET);
+      expect(verifyJwt(old, SECRET, expected())).toEqual({
+        ok: false,
+        failure: 'expired',
+      });
+      expect(
+        verifyJwt(old, SECRET, expected({ ignoreExpiry: true })),
+      ).toMatchObject({ ok: true });
+      // Everything else is still checked.
+      expect(verifyJwt(old, OTHER, expected({ ignoreExpiry: true }))).toEqual({
+        ok: false,
+        failure: 'signature',
+      });
+    });
+  });
+
   describe('the session version claim (issue #27, D83)', () => {
     it('signs and returns the version', () => {
       expect(

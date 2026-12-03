@@ -10,6 +10,7 @@ import {
 } from '@/modules/challenges/challenge-engine.service';
 
 import { LoginService } from './login.service';
+import type { AuthSessions } from './auth-sessions';
 import type { PasswordHasher } from './password-hasher';
 import type { TokenService } from './tokens/token.service';
 
@@ -20,6 +21,7 @@ import type { TokenService } from './tokens/token.service';
 const USER = '3f2b8f0e-6a1d-4c8e-9a51-0d7f6b2c1e44';
 const ATTEMPT = '9b2f6c1e-3d4a-4f5b-8c7d-0e1f2a3b4c5d';
 const EMAIL = 'a@example.com';
+const SESSION = { id: '7d1c2b3a-4e5f-4a6b-8c7d-9e0f1a2b3c4d', generation: 0 };
 const PAIR = { access: 'a.b.c', refresh: 'd.e.f' };
 const KEY = Buffer.alloc(32, 1).toString('base64url');
 const issued = {
@@ -97,6 +99,7 @@ function setup(
     verify: jest.fn().mockResolvedValue(options.passwordOk ?? true),
   };
   const tokens = { issuePair: jest.fn().mockReturnValue(PAIR) };
+  const sessions = { create: jest.fn().mockResolvedValue(SESSION) };
   const engine = {
     findUserId: jest
       .fn()
@@ -124,8 +127,9 @@ function setup(
     tokens as unknown as TokenService,
     engine as unknown as ChallengeEngine,
     limiter as unknown as RateLimiter,
+    sessions as unknown as AuthSessions,
   );
-  return { service, query, hasher, tokens, engine, limiter };
+  return { service, query, hasher, tokens, engine, limiter, sessions };
 }
 
 async function codeOf(run: () => Promise<unknown>): Promise<string> {
@@ -164,7 +168,7 @@ describe('LoginService', () => {
     });
 
     it('signs a pair for an active user and gives back the failure slot', async () => {
-      const { service, limiter, tokens } = setup();
+      const { service, limiter, tokens, sessions } = setup();
 
       expect(await service.login(LOGIN, '203.0.113.1')).toEqual({
         kind: 'session',
@@ -178,7 +182,9 @@ describe('LoginService', () => {
         EMAIL,
         '203.0.113.1',
       ]);
-      expect(tokens.issuePair).toHaveBeenCalledWith(USER, 2);
+      // A new server-side session per login (issue #26, D90).
+      expect(tokens.issuePair).toHaveBeenCalledWith(USER, 2, SESSION);
+      expect(sessions.create).toHaveBeenCalledWith(expect.anything(), USER);
     });
 
     it('refuses before any hash check when the failure limit is used up', async () => {
@@ -333,7 +339,7 @@ describe('LoginService', () => {
 
   describe('confirm()', () => {
     it('signs, claims and returns the pair for a matching code', async () => {
-      const { service, engine, tokens } = setup();
+      const { service, engine, tokens, sessions } = setup();
 
       expect(
         await service.confirm({ attemptId: ATTEMPT, code: '123456' }),
@@ -344,7 +350,8 @@ describe('LoginService', () => {
         userId: USER,
         userEligible: true,
       });
-      expect(tokens.issuePair).toHaveBeenCalledWith(USER, 5);
+      expect(tokens.issuePair).toHaveBeenCalledWith(USER, 5, SESSION);
+      expect(sessions.create).toHaveBeenCalledTimes(1);
       expect(engine.claim).toHaveBeenCalledWith(
         expect.anything(),
         'login',
@@ -412,8 +419,8 @@ describe('LoginService', () => {
       expect(tokens.issuePair).not.toHaveBeenCalled();
     });
 
-    it('answers a lost claim (a concurrent confirm) with 400', async () => {
-      const { service, engine } = setup();
+    it('answers a lost claim (a concurrent confirm) with 400 and creates no session (D94)', async () => {
+      const { service, engine, sessions, tokens } = setup();
       engine.claim.mockResolvedValueOnce(false);
 
       expect(
@@ -421,10 +428,12 @@ describe('LoginService', () => {
           service.confirm({ attemptId: ATTEMPT, code: '123456' }),
         ),
       ).toBe('invalid_challenge');
+      expect(sessions.create).not.toHaveBeenCalled();
+      expect(tokens.issuePair).not.toHaveBeenCalled();
     });
 
-    it('does not claim when signing fails, so the code can be tried again', async () => {
-      const { service, engine, tokens } = setup();
+    it('signs after the claim inside the transaction, so a signing failure rolls the claim back', async () => {
+      const { service, engine, tokens, sessions } = setup();
       tokens.issuePair.mockImplementationOnce(() => {
         throw new AppException('service_unavailable');
       });
@@ -434,7 +443,10 @@ describe('LoginService', () => {
           service.confirm({ attemptId: ATTEMPT, code: '123456' }),
         ),
       ).toBe('service_unavailable');
-      expect(engine.claim).not.toHaveBeenCalled();
+      // Thrown inside the transaction callback, so the claim and the session row roll back.
+      expect(engine.claim.mock.invocationCallOrder[0]).toBeLessThan(
+        sessions.create.mock.invocationCallOrder[0],
+      );
     });
 
     it.each<[string, Record<string, string>]>([

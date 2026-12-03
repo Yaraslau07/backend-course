@@ -681,3 +681,53 @@ On 2026-11-28 a critical advisory (GHSA-ghv9-86vm-4v8m / CVE-2026-137199: comman
 It isn't reachable here: the image is Linux, and glob uses `foreground-child` only in its CLI, which the app never runs. The fixed releases (7.1.0–7.1.2) were four days old, short of the two-week buffer D36 keeps against a compromised or broken release. The author chose to take the fix now rather than allow-list the advisory until the buffer passes: `package.json` has `"overrides": { "cross-spawn": "7.1.2" }`. 7.1.2 has the same three dependencies as 7.0.6 and no install script for registry installs. The override can go once typeorm's own range resolves to a fixed version.
 
 The rule stays: a security fix may skip the buffer only when the advisory fails CI, with a decision entry like this one.
+
+## D89: Issue #26 amends specs 1.2 and 1.3: sessions are stored (2026-12-02)
+
+Issue #26: logout only cleared cookies, refresh left the used token valid for its 30 days, and only blocking or deleting a user ended a session on the server. Fixing it means storing session state, which spec 1.2 rules out ("refresh sessions are not stored on the server", "do not add it to the denylist", no `jti`). The course allows the change in agreement with the mentor; `docs/specs/` stays verbatim. What changes against the literal text:
+
+| Spec | Literal text | Now |
+|---|---|---|
+| 1.2 §1.1, §1.3.4 | sessions are not stored; a used refresh stays valid until its `exp` | one `auth_sessions` row per login (no token stored); refresh rotates (D90, D91) |
+| 1.2 §1.3.3 | claims without `jti`; refresh cookie `Path=/auth/refresh` | plus `sid` (and `gen` on refresh), still no `jti`; refresh cookie `Path=/auth` (D92) |
+| 1.2 §1.3.5 | logout doesn't touch the refresh token on the server | logout revokes the session (D92) |
+| 1.3 §1.3.1 step 4 | the access check reads only the user's `id` and `status` | it also reads the session the token names (D90) |
+
+## D90: Server-side sessions (2026-12-02)
+
+- **Table `auth_sessions`**, one row per login: `id` (the token's `sid`), `user_id`, `refresh_generation`, `created_at`, `last_used_at`, `expires_at`, `revoked_at`, `revoked_reason` (`logout`, `reuse_detected`). No token, hash of a token, IP or user agent: the row only says whether the session is live and which rotation step is current. `(sid, gen)` does what a `jti` would, without storing a secret.
+- **Login** (direct and confirm) creates the row in a transaction and signs the pair before commit, so a signing failure leaves no row. Confirm creates it only after winning the challenge claim (D94). `AuthSessions` (`src/modules/auth/auth-sessions.ts`) owns every write to the table.
+- **The access check** stays one query: the user (`status`, `session_version`) `LEFT JOIN` the session the token names. A missing, revoked or expired session is `401 invalid_session`, logged as `revoked`. So a logout or a reuse revocation ends the access token on its next request, not 15 minutes later. The verified `sid` goes on `request.authSessionId`.
+- **Lock order** gains a step: policy → user → challenge → **session** → job. Refresh locks the user row `FOR SHARE` (different devices don't wait for each other) and then the session `FOR UPDATE`. Because a block or an email change holds the user row `FOR UPDATE`, a refresh that overlaps one waits and then sees the bumped version: the race D87 documented is gone.
+- **Email-change confirm** advances the caller's own session one generation (`AuthSessions.advance()`) and signs the new pair with it, so the confirming device keeps its session while the version bump ends every other one. If that session ended meanwhile, the confirm rolls back with `401`.
+- **`session_version` stays** as the "every device" switch (email change, block, D83, D87); session rows are the per-device one. Anonymization deletes the user's rows, through the `sessions` eraser (D94). `AuthSessionRetention` deletes rows revoked or expired more than 30 days ago, every 10 minutes in batches of 500 (at most 20 per sweep), not in tests.
+
+## D91: Rotation and reuse detection (2026-12-02)
+
+- A refresh token carries `gen`. Only the session's current `refresh_generation` rotates: the row moves one step on, `last_used_at` and `expires_at` (30 days) are reset, and the new pair carries the new `gen`. The used token is spent.
+- **Reuse:** a token with an older generation is a copy of a spent token; someone kept it. The whole session is revoked (`reuse_detected`), so the newest token, held by either the owner or the thief, stops working too and the owner has to sign in again. The revocation is returned as an outcome and commits; the answer is `401` and a `refresh` warning with category `reuse_detected`.
+- **Parallel tabs:** two tabs refreshing with the same cookie at once would look like reuse. The previous generation, used within `REUSE_GRACE_SECONDS` (10 s) of the last rotation, is a `401` (`concurrent_refresh`) **without** revocation: the browser shares one cookie jar, so the tab that lost already has the winner's cookies. Two generations back is reuse even within the window. The trade-off (a thief replaying within those 10 s isn't caught) is in `known-gaps.md`.
+- A generation from the future can't come from us; it is refused as `invalid`, without revoking.
+
+## D92: Logout revokes, and the refresh cookie moves to /auth (2026-12-02)
+
+- Logout reads the refresh cookie, or else the access cookie, verifies its signature and claims **ignoring expiry** (an expired token still names its session authentically), and revokes that session (`logout`). A missing, forged or foreign token revokes nothing. The answer is always `204` with both cookies cleared, as spec 1.2 §1.3.5 says. A database outage is logged (`logout`, `unavailable`) and still answers `204`, because the cookies are cleared either way; a bug still reaches the error filter.
+- **Cookie path:** the refresh cookie was `Path=/auth/refresh`, so browsers never sent it to `/auth/logout`, and the access cookie is gone 15 minutes after it was set: after that, logout couldn't name the session. It is now `Path=/auth`, which also reaches `/auth/login` and `/auth/register` (harmless: they don't read it). A browser keys cookies by name and path, so logout also clears the old `/auth/refresh` cookie. Login doesn't, so a browser that still holds it sends it first to `/auth/refresh` and gets `401` until it logs out once (D94).
+- CSRF is unchanged: logout is a public write checked by the guard.
+
+## D93: Tokens from before sessions stop working (2026-12-02)
+
+`sid` is a required claim, so every token signed before this release fails verification (`claims`) and everyone signs in once more. The alternative, adopting a token without `sid` into a new session on its first refresh, would keep the old 30-day refresh tokens usable and un-revocable for their remaining lifetime, which is the problem issue #26 is about. The migration creates an empty table; no backfill is possible, since no tokens were stored.
+
+## D94: Session fixes from the PR #29 review (2026-12-02)
+
+From the `/code-review` of PR #29 (findings 2, 4, 5 and 6; the rest are below):
+- **Login confirm** creates the session row only after it wins the challenge claim. Before, a confirm that lost the race to a parallel one still committed its row: no token named it, so it was harmless, but it lingered until retention. Signing still happens before commit, so a signing failure rolls the claim back and the code can be tried again (spec 1.2 §1.3.2).
+- **Sessions are erased by an eraser**, `AuthSessionsEraser` (owner `sessions` in `USER_DATA_OWNERS`), not by a hard-coded `DELETE` in the worker's final transaction. That is the rule every module with user data follows (D61), and it also restores the lock order: the final transaction locked the job row and then wrote session rows (job → session, against policy → user → challenge → session → job). The eraser is one `DELETE` guarded by the user's status (`deleting` or `deleted`), so a job/user mismatch never signs a live user out; it is a no-op then, and the final transaction refuses such a job anyway. No session can appear between the eraser and the final transaction: login and the access check refuse a `deleting` user.
+- **Logout is rate limited** (`logout_ip`, 30 per IP per minute, the refresh number): since issue #26 it writes to the database. Applied in code since D95, so the cookies are always cleared.
+- **Not changed** (the author's call): a refresh that loses a parallel race still answers `401 invalid_session` like a dead session (D91). A client must not answer a refresh `401` with a logout without retrying once, or it revokes the session the other tab just renewed. The stale `/auth/refresh` cookie a returning browser may still hold is not expired by login (finding 1); D92's note that a refresh re-sets it is wrong for that case, and logging out once clears it.
+
+## D95: Fixes from the second PR #29 review (2026-12-03)
+
+- **A limited logout still signs the browser out.** D94 put `logout_ip` on the route, so over the limit the guard answered `429` before the handler cleared the cookies: many users behind one office IP, or one client looping on logout, could leave the next user signed in, against spec 1.2 §1.3.5 ("always 204"). The policy is now `custom` and limits only the revocation: `SessionService.logout()` takes a slot when a token names a session, and over the limit it logs `logout` / `rate_limited` and skips the write. The answer is `204` with the cookies cleared either way; the session ends at its own expiry, like the outage case. Logouts that name no session count nothing.
+- **An email confirm whose session ended is logged.** If the caller's session is revoked between the access check and the confirm, `advance()` finds nothing. That used to throw inside the savepoint and roll back the whole transaction, with no `email_change_confirm` line. It now rolls back to the savepoint (the email, the version bump, the claim and the consumed challenges go with it, so the code stays usable) and returns a refusal, `invalid_session` / `session_ended`, logged as `result: refused` with its reason. Refusals now log their safe reason constant.

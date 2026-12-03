@@ -136,6 +136,8 @@ describe('DeletionWorker (spec 1.6 §1.3.5, §1.3.6)', () => {
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(ran(sql, "status = 'deleted'")).toBe(true);
     expect(ran(sql, "SET status = 'succeeded'")).toBe(true);
+    // Sessions are the auth module's eraser's, not the final transaction's (D94).
+    expect(ran(sql, 'auth_sessions')).toBe(false);
     // No roles were left, so the RBAC version is not bumped.
     expect(ran(sql, 'version = version + 1')).toBe(false);
   });

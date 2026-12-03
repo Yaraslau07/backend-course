@@ -4,10 +4,10 @@ import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { DataSource } from 'typeorm';
 
 import { AppConfig } from '@/core/config/config.types';
-import { TokenService } from '@/modules/auth/tokens/token.service';
 
 import { createUser, setStatus } from './utils/auth';
 import { createTestApp } from './utils/create-test-app';
+import { pairFor } from './utils/sessions';
 import { LogCapture } from './utils/log-capture';
 import { resetRateLimits } from './utils/rate-limits';
 import {
@@ -97,6 +97,9 @@ const claims = (sub: string, overrides: Record<string, unknown> = {}) => {
     iat,
     exp: iat + 900,
     token_use: 'access',
+    // Required since issue #26 (D93); a random one names no session, which is fine for these
+    // cases: each is refused before the session is looked at.
+    sid: randomUUID(),
     ...overrides,
   };
 };
@@ -254,7 +257,7 @@ describe('401 invalid_session for every identity failure (spec 1.3 §1.4)', () =
   });
 
   it('accepts the access token from the cookie only', async () => {
-    const token = app.get(TokenService).issuePair(actor.id, 0).access;
+    const token = (await pairFor(app, actor.id)).access;
 
     const header = await call('GET', '/__routes/protected', {
       headers: { authorization: `Bearer ${token}` },

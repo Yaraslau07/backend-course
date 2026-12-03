@@ -102,10 +102,12 @@ Content-Type: application/json
   "attemptId": "<attemptId from the 202>"
 }
 
-### Refresh: 204 with a new pair, from the refresh cookie only; 401 invalid_session without it
+### Refresh: 204 with a new pair, from the refresh cookie only; 401 invalid_session without it.
+# Rotates (issue #26): the used refresh token is spent. Replaying it after 10 s revokes the whole
+# session, so even the newest pair stops working; within 10 s it is a 401 without revocation.
 POST {{baseUrl}}/auth/refresh
 
-### Logout: always 204, clears both cookies
+### Logout: always 204, clears both cookies and revokes this session (access and refresh die at once)
 POST {{baseUrl}}/auth/logout
 
 ### Logout from an untrusted origin: 403 csrf_rejected
