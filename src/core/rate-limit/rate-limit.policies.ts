@@ -50,10 +50,10 @@ export const RATE_LIMIT_POLICIES = {
     spec: '1.2 §1.6: refresh, 30 requests per IP per minute',
   },
   logout_ip: {
-    by: 'ip',
+    by: 'custom',
     limit: 30,
     windowSeconds: 60,
-    spec: 'D94 logout writes since issue #26; the refresh number, 30 per IP per minute',
+    spec: 'D95 logout revocations (a write since issue #26), 30 per IP per minute, the refresh number; applied in code so the cookies are always cleared',
   },
   profile_read_self: {
     by: 'custom',

@@ -335,17 +335,34 @@ describe('Sessions (e2e)', () => {
       );
     });
 
-    it('allows 30 logouts per IP per minute; the 31st is 429 (D94)', async () => {
+    it('over 30 revocations per IP per minute, still answers 204 and clears the cookies, but leaves the session to expire (D95)', async () => {
       const from = ip();
       for (let i = 0; i < 30; i++) {
+        const { access, refresh } = await signIn();
         expect(
-          (await send(app, '/auth/logout', { remoteAddress: from })).status,
+          (
+            await send(app, '/auth/logout', {
+              remoteAddress: from,
+              cookies: { access_token: access, refresh_token: refresh },
+            })
+          ).status,
         ).toBe(204);
       }
-      const res = await send(app, '/auth/logout', { remoteAddress: from });
+      const { access, refresh } = await signIn();
+      const res = await send(app, '/auth/logout', {
+        remoteAddress: from,
+        cookies: { access_token: access, refresh_token: refresh },
+      });
 
-      expect(res.status).toBe(429);
-      expect(res.body.code).toBe('too_many_requests');
+      expectCleared(res);
+      // Not revoked: the limit only stops the database write.
+      expect(
+        (
+          await send(app, '/auth/refresh', {
+            cookies: { refresh_token: refresh },
+          })
+        ).status,
+      ).toBe(204);
     });
   });
 

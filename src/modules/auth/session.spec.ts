@@ -445,7 +445,7 @@ describe('LoginController', () => {
     await c.refresh(requestWith(), reply);
     await c.logout(requestWith(), reply);
     // Revokes the session named by the cookies (issue #26); `read` returns 'R' for both here.
-    expect(logout).toHaveBeenCalledWith('R', 'R');
+    expect(logout).toHaveBeenCalledWith('203.0.113.1', 'R', 'R');
     expect(await c.resend({ attemptId: 'x' })).toEqual({ method: 'otp' });
 
     expect(cookies.set).toHaveBeenCalledTimes(2);

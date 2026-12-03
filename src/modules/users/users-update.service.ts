@@ -283,13 +283,21 @@ export class UsersUpdateService {
               'replaced',
             );
           // The confirming device keeps its session (D90): one rotation step on, at the new
-          // version. If the session ended meanwhile (logout elsewhere, reuse), nothing changes.
+          // version. If the session ended meanwhile (logout elsewhere, reuse), nothing changes:
+          // the savepoint rolls back and the refusal is returned, so it is logged (D95).
           const session = await this.sessions.advance(
             manager,
             actor,
             sessionId,
           );
-          if (!session) throw new AppException('invalid_session');
+          if (!session) {
+            await manager.query('ROLLBACK TO SAVEPOINT email_update');
+            await manager.query('RELEASE SAVEPOINT email_update');
+            return {
+              ok: false,
+              error: new ChallengeRejected('invalid_session', 'session_ended'),
+            };
+          }
           // Before commit: a signing failure (503) rolls the change back and the code stays usable.
           const pair = this.tokens.issuePair(
             actor,
@@ -328,7 +336,9 @@ export class UsersUpdateService {
         event: 'email_change_confirm',
         actorUserId: actor,
         result: outcome.ok ? 'success' : 'refused',
-        ...(outcome.ok ? { sessionsRevoked: true } : {}),
+        ...(outcome.ok
+          ? { sessionsRevoked: true }
+          : { reason: outcome.error.reason }),
       },
       'email confirmation finished',
     );

@@ -86,6 +86,7 @@ A running list of what's still outstanding. Check it before assuming something i
 - **The reuse grace window (D91):** a spent refresh token used again within 10 s of its rotation is refused without revoking the session, so parallel tabs don't sign each other out. A thief who replays within those 10 s gets a 401 but doesn't end the owner's session; after them, any replay does.
 - **A stale pre-#26 refresh cookie** (`Path=/auth/refresh`) isn't expired by login, only by logout. A browser that kept one sends it first to `/auth/refresh` and gets `401` until it logs out once, for at most the 30 days the old cookie lives (D94).
 - **A lost parallel refresh is `401` like a dead session** (D91, D94). A client that answers it with a logout instead of retrying once revokes the session the other tab just renewed.
+- **Logout over its limit** (`logout_ip`, D95) clears the cookies but doesn't revoke the session; it is logged (`logout`, `rate_limited`), and the session ends at its own expiry.
 - **Logout during a database outage** clears the cookies but can't revoke the session; it is logged (`logout`, `unavailable`), and the session ends at its own expiry or the next replay.
 - **The access token is not rotated:** it stays valid for its 15 minutes unless its session is revoked or the user's version is bumped; every request checks both.
 - **Only an email change and a block bump the session version.** A future password change should bump it too.

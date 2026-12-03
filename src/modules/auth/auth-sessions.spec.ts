@@ -5,6 +5,7 @@ import type { DataSource, EntityManager } from 'typeorm';
 
 import type { ConfigService } from '@/core/config/config.service';
 import { AppException } from '@/core/errors/app.exception';
+import type { RateLimiter } from '@/core/rate-limit/rate-limiter.service';
 
 import { AuthSessions, REUSE_GRACE_SECONDS } from './auth-sessions';
 import { SessionService } from './session.service';
@@ -209,6 +210,7 @@ describe('SessionService.refresh (rotation)', () => {
       { query, transaction, manager } as unknown as DataSource,
       tokens,
       sessions as unknown as AuthSessions,
+      {} as RateLimiter,
     );
     return { service, sessions, query, transaction };
   }
@@ -281,21 +283,27 @@ describe('SessionService.refresh (rotation)', () => {
 });
 
 describe('SessionService.logout (revocation)', () => {
-  function setup(revoke: jest.Mock = jest.fn().mockResolvedValue(true)) {
+  const IP = '203.0.113.9';
+  function setup(
+    revoke: jest.Mock = jest.fn().mockResolvedValue(true),
+    allowed = true,
+  ) {
     const sessions = { revoke };
     const manager = {} as EntityManager;
+    const limiter = { consume: jest.fn().mockResolvedValue({ allowed }) };
     const service = new SessionService(
       { manager } as unknown as DataSource,
       tokens,
       sessions as unknown as AuthSessions,
+      limiter as unknown as RateLimiter,
     );
-    return { service, sessions, manager };
+    return { service, sessions, manager, limiter };
   }
   const pair = tokens.issuePair(USER, 0, { id: SID, generation: 4 });
 
   it('revokes the session named by the refresh cookie', async () => {
     const s = setup();
-    await s.service.logout(pair.refresh, undefined);
+    await s.service.logout(IP, pair.refresh, undefined);
     expect(s.sessions.revoke).toHaveBeenCalledWith(
       s.manager,
       USER,
@@ -306,7 +314,7 @@ describe('SessionService.logout (revocation)', () => {
 
   it('falls back to the access cookie when there is no refresh cookie', async () => {
     const s = setup();
-    await s.service.logout(undefined, pair.access);
+    await s.service.logout(IP, undefined, pair.access);
     expect(s.sessions.revoke).toHaveBeenCalledWith(
       s.manager,
       USER,
@@ -321,16 +329,18 @@ describe('SessionService.logout (revocation)', () => {
     const old = tokens.issuePair(USER, 0, { id: SID, generation: 0 }).access;
     jest.spyOn(Date, 'now').mockImplementation(realNow);
     const s = setup();
-    await s.service.logout(undefined, old);
+    await s.service.logout(IP, undefined, old);
     expect(s.sessions.revoke).toHaveBeenCalled();
   });
 
   it('revokes nothing for missing or forged cookies, and still resolves', async () => {
     const s = setup();
-    await expect(s.service.logout(undefined, undefined)).resolves.toBe(
+    await expect(s.service.logout(IP, undefined, undefined)).resolves.toBe(
       undefined,
     );
-    await expect(s.service.logout('junk', 'a.b.c')).resolves.toBe(undefined);
+    await expect(s.service.logout(IP, 'junk', 'a.b.c')).resolves.toBe(
+      undefined,
+    );
     expect(s.sessions.revoke).not.toHaveBeenCalled();
   });
 
@@ -343,7 +353,7 @@ describe('SessionService.logout (revocation)', () => {
           Object.assign(new Error('down'), { code: 'ECONNREFUSED' }),
         ),
     );
-    await expect(s.service.logout(pair.refresh, undefined)).resolves.toBe(
+    await expect(s.service.logout(IP, pair.refresh, undefined)).resolves.toBe(
       undefined,
     );
     expect((error.mock.calls as unknown[][])[0][0]).toMatchObject({
@@ -352,9 +362,32 @@ describe('SessionService.logout (revocation)', () => {
     });
   });
 
+  it('over the limit, revokes nothing but still resolves, so the cookies are cleared (D95)', async () => {
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    const s = setup(undefined, false);
+    await expect(s.service.logout(IP, pair.refresh, undefined)).resolves.toBe(
+      undefined,
+    );
+    expect(s.limiter.consume).toHaveBeenCalledWith('logout_ip', [IP]);
+    expect(s.sessions.revoke).not.toHaveBeenCalled();
+    expect((warn.mock.calls as unknown[][])[0][0]).toMatchObject({
+      event: 'logout',
+      result: 'rate_limited',
+    });
+    warn.mockRestore();
+  });
+
+  it('counts only logouts that name a session', async () => {
+    const s = setup();
+    await s.service.logout(IP, 'junk', undefined);
+    expect(s.limiter.consume).not.toHaveBeenCalled();
+  });
+
   it('lets a bug through instead of hiding it', async () => {
     const bug = new TypeError('boom');
     const s = setup(jest.fn().mockRejectedValue(bug));
-    await expect(s.service.logout(pair.refresh, undefined)).rejects.toBe(bug);
+    await expect(s.service.logout(IP, pair.refresh, undefined)).rejects.toBe(
+      bug,
+    );
   });
 });

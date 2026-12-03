@@ -4,6 +4,7 @@ import { DataSource } from 'typeorm';
 
 import { AppException } from '@/core/errors/app.exception';
 import { classifyDbError } from '@/core/errors/db-errors';
+import { RateLimiter } from '@/core/rate-limit/rate-limiter.service';
 
 import { AuthSessions } from './auth-sessions';
 import { TokenService, type TokenPair } from './tokens/token.service';
@@ -28,6 +29,7 @@ export class SessionService {
     @InjectDataSource() private readonly db: DataSource,
     private readonly tokens: TokenService,
     private readonly sessions: AuthSessions,
+    private readonly limiter: RateLimiter,
   ) {}
 
   /**
@@ -103,8 +105,16 @@ export class SessionService {
    * expired token still names its session; a forged or missing one names none. Always resolves
    * for the client: the cookies are cleared either way. A database outage is logged, and the
    * session then ends only at its own expiry; a bug still reaches the error filter.
+   *
+   * Only the revocation, the one write, is limited (`logout_ip`, D95): over the limit the session
+   * is left to its own expiry, but the answer is still `204` with the cookies cleared, so a
+   * shared IP can never keep someone signed in.
    */
-  async logout(refreshToken?: string, accessToken?: string): Promise<void> {
+  async logout(
+    ip: string,
+    refreshToken?: string,
+    accessToken?: string,
+  ): Promise<void> {
     const named =
       this.sessionOf('refresh', refreshToken) ??
       this.sessionOf('access', accessToken);
@@ -117,6 +127,19 @@ export class SessionService {
     }
     let revoked: boolean;
     try {
+      const slot = await this.limiter.consume('logout_ip', [ip]);
+      if (!slot.allowed) {
+        this.logger.warn(
+          {
+            event: 'logout',
+            result: 'rate_limited',
+            userId: named.userId,
+            sessionId: named.sid,
+          },
+          'logout over the limit; cookies cleared, session not revoked',
+        );
+        return;
+      }
       revoked = await this.sessions.revoke(
         this.db.manager,
         named.userId,

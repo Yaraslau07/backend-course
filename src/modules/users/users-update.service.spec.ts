@@ -545,12 +545,20 @@ describe('step-up and notices for email change (issue #27)', () => {
     expect(JSON.stringify(entry)).not.toContain(row.email);
     warn.mockRestore();
   });
-  it('rolls the change back when the calling session is gone by the time of the confirm', async () => {
+  it('rolls the change back and logs the refusal when the calling session is gone by the time of the confirm (D95)', async () => {
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
     const s = setup();
     s.sessions.advance.mockResolvedValue(null);
     await expect(confirm(s)).rejects.toMatchObject({ code: 'invalid_session' });
     expect(s.tokens.issuePair).not.toHaveBeenCalled();
-    expect(s.sql).not.toHaveBeenCalledWith('RELEASE SAVEPOINT email_update');
+    expect(s.sql).toHaveBeenCalledWith('ROLLBACK TO SAVEPOINT email_update');
+    expect(s.mail.sendNotice).not.toHaveBeenCalled();
+    const entry = (log.mock.calls as unknown[][]).find(
+      ([fields]) =>
+        (fields as { event?: string }).event === 'email_change_confirm',
+    )?.[0];
+    expect(entry).toMatchObject({ result: 'refused', reason: 'session_ended' });
+    log.mockRestore();
   });
   it('still answers the change when the notice cannot be sent', async () => {
     const s = setup();
