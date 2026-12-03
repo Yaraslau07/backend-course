@@ -38,6 +38,7 @@ import {
   normalizePatch,
   emailChangeInput,
   challengeInput,
+  passwordChangeInput,
 } from './update-input';
 import { validateUserId } from './user-list-query';
 import { uuidOrNull } from './user-ids';
@@ -66,15 +67,51 @@ export class UsersUpdateService {
     private readonly passwords: PasswordWriter,
   ) {}
 
-  /** Issue #25 (D96). Stub; implemented after the tests. */
-  changePassword(
+  /**
+   * Issue #25 (D96), the order of D84: owner, body, current password, and the new hash, all before
+   * the transaction (no argon2 under a lock, D40). Then, under the user lock, the password is still
+   * the one checked, the writer replaces it (session-version bump, open challenges ended), and this
+   * session moves one step on and is re-signed before commit: every other device is signed out,
+   * this one keeps working, as after an email change (D83). The owner is told, best effort.
+   */
+  async changePassword(
     actor: string,
     target: string,
     raw: unknown,
     sessionId: string,
   ): Promise<TokenPair> {
-    void [actor, target, raw, sessionId, this.hasher, this.passwords];
-    return Promise.reject(new Error('changePassword: not implemented'));
+    this.self(actor, target, 'UsersUpdate.passwordChange');
+    const { currentPassword, newPassword } = passwordChangeInput(raw);
+    const verified = await this.stepUp.verify(
+      actor,
+      currentPassword,
+      'UsersUpdate.passwordChange',
+    );
+    const hash = await this.hasher.hash(newPassword);
+    const { pair, email } = await this.db.transaction(async (manager) => {
+      const row = await this.lock(manager, actor);
+      if (row.status !== 'active') throw new AppException('conflict');
+      await this.stepUp.assertCurrent(manager, actor, verified);
+      const version = await this.passwords.replace(manager, actor, hash);
+      const session = await this.sessions.advance(manager, actor, sessionId);
+      // The session ended meanwhile (logout elsewhere, reuse): nothing changes.
+      if (!session) throw new AppException('invalid_session');
+      return {
+        pair: this.tokens.issuePair(actor, version, session),
+        email: row.email,
+      };
+    });
+    this.logger.log(
+      {
+        event: 'password_change',
+        actorUserId: actor,
+        result: 'success',
+        sessionsRevoked: true,
+      },
+      'password changed',
+    );
+    void this.notify(email, 'password_changed');
+    return pair;
   }
 
   async patch(
@@ -449,14 +486,17 @@ export class UsersUpdateService {
    */
   private async notify(
     to: string,
-    notice: 'email_change_requested' | 'email_changed',
+    notice: 'email_change_requested' | 'email_changed' | 'password_changed',
   ): Promise<void> {
     try {
       await this.mail.sendNotice(to, notice);
     } catch (error) {
       this.logger.warn(
         {
-          event: 'email_change_notice',
+          event:
+            notice === 'password_changed'
+              ? 'password_changed_notice'
+              : 'email_change_notice',
           notice,
           result: 'unavailable',
           reason:
@@ -480,9 +520,13 @@ export class UsersUpdateService {
       `UsersUpdate.${operation}`,
     );
   }
-  private self(actor: string, target: string): void {
+  private self(
+    actor: string,
+    target: string,
+    operation = 'UsersUpdate.emailChange',
+  ): void {
     validateUserId(target);
-    this.ownership.assertOwner(actor, target, 'UsersUpdate.emailChange');
+    this.ownership.assertOwner(actor, target, operation);
   }
   private async lock(
     manager: EntityManager,

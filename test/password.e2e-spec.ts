@@ -390,7 +390,7 @@ describe('forgot password (D97)', () => {
   it('ends a pending login challenge, so the old password can no longer finish a sign-in', async () => {
     const user = await person();
     await db.query(
-      `INSERT INTO login_challenges (user_id, method, secret_hash) VALUES ($1, 'otp', '\\x00')`,
+      `INSERT INTO login_challenges (user_id, method, secret_hash) VALUES ($1, 'otp', decode(repeat('00', 32), 'hex'))`,
       [user.id],
     );
     const { challengeId } = (await forgot(user.email)).json<{

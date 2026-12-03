@@ -745,7 +745,7 @@ describe('changePassword (issue #25, D96)', () => {
   });
 
   it.each([
-    ['no body', undefined],
+    ['no body', null],
     ['a missing current password', { newPassword: NEW_PASSWORD }],
     ['a missing new password', { currentPassword: PASSWORD }],
     [

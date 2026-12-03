@@ -100,8 +100,8 @@ export class StepUpAuth {
 
   /**
    * Inside the flow's transaction, after the user row is locked: the password checked before the
-   * transaction is still the current one. Nothing changes a password today; this keeps the check
-   * honest if something ever does, at the cost of one indexed comparison.
+   * transaction is still the current one: a change, reset or admin reset that committed in
+   * between (issue #25) makes this a 403, at the cost of one indexed comparison.
    */
   async assertCurrent(
     manager: EntityManager,
