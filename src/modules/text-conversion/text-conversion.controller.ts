@@ -13,6 +13,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { CurrentUserId } from '@/core/authorization/current-user';
 import { RequirePermission } from '@/core/authorization/route-access';
 import { ConfigService } from '@/core/config/config.service';
+import { RateLimit } from '@/core/rate-limit/rate-limit.decorator';
 import { ConverterRegistry } from '@/modules/transformations/converter-registry';
 import {
   type ConversionOperation,
@@ -42,6 +43,7 @@ export class TextConversionController {
   @Post()
   @HttpCode(200)
   @RequirePermission('transformations', 'convert')
+  @RateLimit('conversion_user', 'conversion_ip')
   @ApiOperation({
     summary: 'Convert CSV, JSON, XML or YAML to another of them',
   })
@@ -75,12 +77,18 @@ export class TextConversionController {
   })
   @ApiResponse({ status: 413, description: 'Input or result over its limit' })
   @ApiResponse({
+    status: 429,
+    description:
+      'Over the conversion limit (per user or per IP, text and image together), with Retry-After',
+  })
+  @ApiResponse({
     status: 415,
     description: 'Unsupported format, or MIME type contradicting the extension',
   })
   @ApiResponse({
     status: 503,
-    description: 'History or temporary storage unavailable',
+    description:
+      'History or temporary storage unavailable, or the pool is full (conversion_busy, with Retry-After)',
   })
   @ApiResponse({ status: 504, description: 'Not finished within 30 seconds' })
   convert(

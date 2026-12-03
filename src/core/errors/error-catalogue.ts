@@ -119,6 +119,10 @@ export const ERROR_CATALOGUE = {
     status: 503,
     message: 'A required service is unavailable. Try again later.',
   },
+  conversion_busy: {
+    status: 503,
+    message: 'The server is busy with other conversions. Try again shortly.',
+  },
   authorization_unavailable: {
     status: 503,
     message: 'Authorization is temporarily unavailable. Try again later.',

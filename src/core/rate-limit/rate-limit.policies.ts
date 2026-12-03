@@ -147,19 +147,15 @@ export const RATE_LIMIT_POLICIES = {
   },
   conversion_user: {
     by: 'user',
-    limit: () => {
-      throw new Error('not implemented');
-    },
+    limit: (get) => get('CONVERSION_RATE_LIMIT_USER_PER_MINUTE'),
     windowSeconds: 60,
-    spec: 'D101 conversions (text and image together): per user per minute, from config',
+    spec: 'D101 conversions (text and image together): per user per minute, from config (default 10)',
   },
   conversion_ip: {
     by: 'ip',
-    limit: () => {
-      throw new Error('not implemented');
-    },
+    limit: (get) => get('CONVERSION_RATE_LIMIT_IP_PER_MINUTE'),
     windowSeconds: 60,
-    spec: 'D101 conversions (text and image together): per IP per minute, from config',
+    spec: 'D101 conversions (text and image together): per IP per minute, from config (default 30)',
   },
 } as const satisfies Record<string, RateLimitPolicy>;
 

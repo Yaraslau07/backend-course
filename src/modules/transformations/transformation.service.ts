@@ -45,6 +45,9 @@ export interface ConversionResult {
   saveStatus: SaveStatus;
 }
 
+/** `Retry-After` for a full pool: a short conversion frees a slot in about this long (D102). */
+export const BUSY_RETRY_AFTER_SECONDS = 5;
+
 export type SaveStatus = 'not_requested' | 'pending' | 'error';
 
 /** What an endpoint (specs 2.1, 2.2) supplies: its upload rules and how to read the request. */
@@ -75,29 +78,51 @@ export class TransformationService {
     private readonly temp: TempArea,
   ) {}
 
-  /** Steps 4–9 for one request; the input is removed whatever happens. */
+  /**
+   * Steps 4–9 for one request; the input is removed whatever happens. A full pool turns the
+   * request away twice over (D102): before the upload is read, and again just before the
+   * conversion, when a slot is taken for it. Uploads hold no slot, so a slow client can't block
+   * others; a refusal writes no history row, because no conversion started (D65).
+   */
   async handle(
     userId: string,
     request: FastifyRequest,
     reply: FastifyReply,
     operation: ConversionOperation,
   ): Promise<StreamableFile> {
+    if (this.pool.full) throw this.busy(userId, operation.type);
     const upload = await readUpload(request, this.temp, operation);
     try {
       const { source, target, params, save } = operation.resolve(upload);
-      const result = await this.convert({
-        userId,
-        type: operation.type,
-        source,
-        target,
-        params,
-        input: upload.file,
-        save,
-      });
-      return await this.respond(reply, result);
+      const release = this.pool.admit();
+      if (!release) throw this.busy(userId, operation.type);
+      try {
+        const result = await this.convert({
+          userId,
+          type: operation.type,
+          source,
+          target,
+          params,
+          input: upload.file,
+          save,
+        });
+        return await this.respond(reply, result);
+      } finally {
+        release();
+      }
     } finally {
       await this.temp.remove(upload.file.path).catch(() => undefined);
     }
+  }
+
+  private busy(userId: string, type: TransformationType): AppException {
+    this.logger.warn(
+      { event: 'transformation', userId, type, result: 'busy' },
+      'conversion turned away: the pool is full',
+    );
+    return new AppException('conversion_busy', {
+      retryAfterSeconds: BUSY_RETRY_AFTER_SECONDS,
+    });
   }
 
   /**

@@ -5,7 +5,7 @@ import { Piscina } from 'piscina';
 
 import { ConfigService } from '@/core/config/config.service';
 
-import type { ReleaseSlot } from './conversion-slots';
+import { ConversionSlots, type ReleaseSlot } from './conversion-slots';
 import type { TransformResult, TransformTask } from './worker/transform.worker';
 
 /**
@@ -13,21 +13,28 @@ import type { TransformResult, TransformTask } from './worker/transform.worker';
  * loop; the HTTP request still waits for its result (spec 2.0 §1.6). A conversion past its timeout
  * is aborted, and piscina terminates that thread: a stuck codec is stopped, not abandoned.
  * The timeout covers queueing too, so a saturated pool answers 504 instead of piling up.
+ * At most threads + `TRANSFORMATION_QUEUE_SIZE` conversions run or wait at once; past that a
+ * conversion is turned away before it starts (D102), so the queue never reaches piscina's limit.
  */
 @Injectable()
 export class TransformationPool implements OnModuleDestroy {
   private readonly logger = new Logger('Transformations');
   private readonly pool: Piscina;
+  private readonly slots: ConversionSlots;
 
   constructor(config: ConfigService) {
     // `.ts` under ts-jest and ts-node (tests), `.js` in the build (D67).
     const extension = extname(__filename);
+    const threads = config.get('TRANSFORMATION_WORKER_THREADS');
+    const queue = config.get('TRANSFORMATION_QUEUE_SIZE');
+    this.slots = new ConversionSlots(threads + queue);
     this.pool = new Piscina({
       filename: join(__dirname, 'worker', `transform.worker${extension}`),
-      maxThreads: config.get('TRANSFORMATION_WORKER_THREADS'),
+      maxThreads: threads,
       minThreads: 0,
       idleTimeout: 30_000,
-      maxQueue: 'auto',
+      // A backstop: the slots already keep the queue within this.
+      maxQueue: queue,
       execArgv:
         extension === '.ts' ? ['-r', 'ts-node/register/transpile-only'] : [],
     });
@@ -35,12 +42,12 @@ export class TransformationPool implements OnModuleDestroy {
 
   /** Whether every conversion slot is taken: checked before an upload is read (D102). */
   get full(): boolean {
-    throw new Error('not implemented');
+    return this.slots.full;
   }
 
   /** A conversion slot, or null when the pool and its queue are full (D102). */
   admit(): ReleaseSlot | null {
-    throw new Error('not implemented');
+    return this.slots.take();
   }
 
   async run(task: TransformTask, timeoutMs: number): Promise<TransformResult> {

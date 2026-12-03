@@ -6,15 +6,24 @@ export type ReleaseSlot = () => void;
  * plus its queue. Uploads don't hold a slot, so a slow upload can't block other users.
  */
 export class ConversionSlots {
+  private taken = 0;
+
   constructor(readonly capacity: number) {}
 
   /** Whether every slot is taken right now. */
   get full(): boolean {
-    throw new Error('not implemented');
+    return this.taken >= this.capacity;
   }
 
   /** A slot, or null when every slot is taken. */
   take(): ReleaseSlot | null {
-    throw new Error('not implemented');
+    if (this.full) return null;
+    this.taken += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.taken -= 1;
+    };
   }
 }
