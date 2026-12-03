@@ -63,7 +63,6 @@ export interface AppConfig {
   LOGIN_EMAIL_CONFIRMATION_METHOD: ConfirmationMethod;
   EMAIL_CHANGE_METHOD: ConfirmationMethod;
   DELETION_CONFIRMATION_METHOD: ConfirmationMethod;
-  PASSWORD_RESET_METHOD: ConfirmationMethod;
   REGISTRATION_RATE_LIMIT_PER_HOUR: number;
   RBAC_BOOTSTRAP_ADMIN_USER_ID?: string;
   DELETION_WORKER_LEASE_SECONDS: number;

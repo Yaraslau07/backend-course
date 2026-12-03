@@ -209,7 +209,6 @@ export const configSchema = Joi.object<AppConfig>({
   LOGIN_EMAIL_CONFIRMATION_METHOD: method(),
   EMAIL_CHANGE_METHOD: method(),
   DELETION_CONFIRMATION_METHOD: method(),
-  PASSWORD_RESET_METHOD: method(),
   REGISTRATION_RATE_LIMIT_PER_HOUR: Joi.number()
     .integer()
     .min(1)

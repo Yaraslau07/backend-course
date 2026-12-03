@@ -12,6 +12,7 @@ import {
   ip,
   PASSWORD,
   parseSetCookies,
+  tokenFrom,
 } from './utils/auth';
 import { createTestApp } from './utils/create-test-app';
 import { LogCapture } from './utils/log-capture';
@@ -206,18 +207,21 @@ describe('POST /users/:userId/password (change, D96)', () => {
   });
 });
 
-describe('forgot password (D97)', () => {
+describe('forgot password (D97, D100)', () => {
   const forgot = (email: string, from = ip()) =>
     post('/auth/password/forgot', { email }, undefined, from);
   const reset = (body: Record<string, unknown>) =>
     post('/auth/password/reset', body);
+  /** The token of the newest reset mail to this address. */
+  const linkFor = async (email: string) =>
+    remember(tokenFrom((await waitForMail(email)).text));
 
   async function person() {
     const email = remember(`forgot-${randomUUID()}@example.com`);
     return createUser(app, { email });
   }
 
-  it('mails a code; the reset with email + code sets the new password, signs out every session, and does not sign in', async () => {
+  it('mails a link; the reset sets the new password, signs out every session, and does not sign in', async () => {
     const user = await person();
     const device = rememberPair(await pairFor(app, user.id));
 
@@ -225,17 +229,15 @@ describe('forgot password (D97)', () => {
     expect(res.statusCode).toBe(202);
     expect(res.json()).toEqual({
       confirmationRequired: true,
-      method: 'otp',
+      method: 'magic_link',
       expiresInSeconds: 600,
       resendAfterSeconds: 60,
     });
-    const code = remember(codeFrom((await waitForMail(user.email)).text));
+    const mail = await waitForMail(user.email);
+    expect(mail.text).toContain('/auth/password/reset#token=');
+    const token = remember(tokenFrom(mail.text));
 
-    const done = await reset({
-      email: user.email,
-      code,
-      newPassword: NEW_PASSWORD,
-    });
+    const done = await reset({ token, newPassword: NEW_PASSWORD });
     expect(done.statusCode).toBe(204);
     expect(done.headers['set-cookie']).toBeUndefined();
 
@@ -243,15 +245,9 @@ describe('forgot password (D97)', () => {
     expect((await refresh(device.refresh)).statusCode).toBe(401);
     expect((await login(user.email, PASSWORD)).statusCode).toBe(401);
     expect((await login(user.email, NEW_PASSWORD)).statusCode).toBe(204);
-    // The code works once.
+    // The link works once.
     expect(
-      (
-        await reset({
-          email: user.email,
-          code,
-          newPassword: `${NEW_PASSWORD}x`,
-        })
-      ).statusCode,
+      (await reset({ token, newPassword: `${NEW_PASSWORD}x` })).statusCode,
     ).toBe(400);
     await waitForMailCount(user.email, 2);
   });
@@ -297,22 +293,15 @@ describe('forgot password (D97)', () => {
       const bodies = answers.map((res) => res.json<object>());
       for (const body of bodies) expect(body).toEqual(bodies[0]);
 
-      const refused = await reset({
-        email,
-        code: '123456',
-        newPassword: NEW_PASSWORD,
-      });
-      expect(refused.statusCode).toBe(400);
-      expect(refused.json()).toMatchObject({ code: 'invalid_challenge' });
       await waitForMail(real.email);
       expect(await hasMail(email)).toBe(false);
     },
   );
 
-  it('a second request within 60 s sends no second mail; after the cooldown it sends a new code and the old one stops working', async () => {
+  it('a second request within 60 s sends no second mail; after the cooldown it sends a new link and the old one stops working', async () => {
     const user = await person();
     await forgot(user.email);
-    const first = remember(codeFrom((await waitForMail(user.email)).text));
+    const first = await linkFor(user.email);
     await forgot(user.email);
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(await countMail(user.email)).toBe(1);
@@ -323,69 +312,45 @@ describe('forgot password (D97)', () => {
     );
     await forgot(user.email);
     await waitForMailCount(user.email, 2);
-    const second = remember(codeFrom((await waitForMail(user.email)).text));
-    if (first !== second)
-      expect(
-        (
-          await reset({
-            email: user.email,
-            code: first,
-            newPassword: NEW_PASSWORD,
-          })
-        ).statusCode,
-      ).toBe(400);
+    const second = await linkFor(user.email);
+    expect(second).not.toBe(first);
     expect(
-      (
-        await reset({
-          email: user.email,
-          code: second,
-          newPassword: NEW_PASSWORD,
-        })
-      ).statusCode,
+      (await reset({ token: first, newPassword: NEW_PASSWORD })).statusCode,
+    ).toBe(400);
+    expect(
+      (await reset({ token: second, newPassword: NEW_PASSWORD })).statusCode,
     ).toBe(204);
   });
 
-  it('counts wrong codes, and every refusal is the same 400 invalid_challenge', async () => {
+  it("a stranger's wrong tokens are all 400 invalid_challenge and don't use up the owner's link (D100)", async () => {
     const user = await person();
     await forgot(user.email);
-    const code = remember(codeFrom((await waitForMail(user.email)).text));
-    const wrong = code === '000000' ? '111111' : '000000';
-    for (let i = 0; i < 5; i++) {
-      const res = await reset({
-        email: user.email,
-        code: wrong,
-        newPassword: NEW_PASSWORD,
-      });
+    const token = await linkFor(user.email);
+    const [id] = token.split('.');
+    for (const guess of [
+      `${id}.${'A'.repeat(43)}`,
+      `${randomUUID()}.${'B'.repeat(43)}`,
+      'not-a-token',
+    ]) {
+      const res = await reset({ token: guess, newPassword: NEW_PASSWORD });
       expect(res.statusCode).toBe(400);
       expect(res.json()).toMatchObject({ code: 'invalid_challenge' });
     }
-    // The 5 attempts are used up: even the right code no longer works.
-    const res = await reset({
-      email: user.email,
-      code,
-      newPassword: NEW_PASSWORD,
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json()).toMatchObject({ code: 'invalid_challenge' });
-    expect((await login(user.email, PASSWORD)).statusCode).toBe(204);
+    expect((await reset({ token, newPassword: NEW_PASSWORD })).statusCode).toBe(
+      204,
+    );
   });
 
   it('checks the new password against the policy before anything else', async () => {
-    const res = await reset({
-      email: remember(`policy-${randomUUID()}@example.com`),
-      code: '123456',
-      newPassword: 'short1',
-    });
+    const res = await reset({ token: 'x.y', newPassword: 'short1' });
     expect(res.statusCode).toBe(400);
     expect(res.json()).toMatchObject({ code: 'validation_failed' });
   });
 
   it.each([
     ['a null token', { token: null }],
-    ['a null email', { email: null, code: '123456' }],
-    ['a null code', { email: 'x@example.com', code: null }],
-    ['both variants', { email: 'x@example.com', code: '123456', token: 'a.b' }],
-    ['no variant', {}],
+    ['no token', {}],
+    ['a code instead of a link', { email: 'x@example.com', code: '123456' }],
   ])('answers %s with 400 validation_failed, never 500', async (_, body) => {
     const res = await reset({ ...body, newPassword: NEW_PASSWORD });
     expect(res.statusCode).toBe(400);
@@ -412,14 +377,72 @@ describe('forgot password (D97)', () => {
       [user.id],
     );
     await forgot(user.email);
-    const code = remember(codeFrom((await waitForMail(user.email)).text));
-    expect(
-      (await reset({ email: user.email, code, newPassword: NEW_PASSWORD }))
-        .statusCode,
-    ).toBe(204);
+    const token = await linkFor(user.email);
+    expect((await reset({ token, newPassword: NEW_PASSWORD })).statusCode).toBe(
+      204,
+    );
     expect(await challengesOf('login_challenges', user.id)).toEqual([
       expect.objectContaining({ consumed_reason: 'replaced' }),
     ]);
+  });
+
+  it('a link mailed to the old address dies with a confirmed email change (D100)', async () => {
+    const actor = await member();
+    await forgot(actor.email);
+    const token = await linkFor(actor.email);
+
+    const next = remember(`moved-${randomUUID()}@example.com`);
+    const started = await post(
+      `/users/${actor.id}/email-change`,
+      { newEmail: next, password: PASSWORD },
+      actor.cookies,
+    );
+    expect(started.statusCode).toBe(202);
+    const code = remember(codeFrom((await waitForMail(next)).text));
+    const confirmed = await post(
+      `/users/${actor.id}/email-change/confirm`,
+      {
+        challengeId: started.json<{ challengeId: string }>().challengeId,
+        code,
+      },
+      actor.cookies,
+    );
+    expect(confirmed.statusCode).toBe(200);
+    for (const cookie of parseSetCookies(
+      confirmed.headers['set-cookie'],
+    ).values())
+      remember(cookie.value);
+
+    expect((await reset({ token, newPassword: NEW_PASSWORD })).statusCode).toBe(
+      400,
+    );
+    expect((await login(next, PASSWORD)).statusCode).toBe(204);
+  });
+
+  it('a block ends an open link, so it does not work again after an unblock (D100)', async () => {
+    const admin = await actorWithRoles(app, ['admin']);
+    remember(admin.cookies.access_token);
+    const user = await person();
+    await forgot(user.email);
+    const token = await linkFor(user.email);
+
+    for (const status of ['blocked', 'active'])
+      expect(
+        (
+          await app.inject({
+            method: 'PATCH',
+            url: `/users/${user.id}`,
+            payload: { status },
+            cookies: admin.cookies,
+            remoteAddress: ip(),
+          })
+        ).statusCode,
+      ).toBe(200);
+
+    expect((await reset({ token, newPassword: NEW_PASSWORD })).statusCode).toBe(
+      400,
+    );
+    expect((await login(user.email, PASSWORD)).statusCode).toBe(204);
   });
 });
 
@@ -453,13 +476,12 @@ describe('POST /admin/users/:userId/password-reset (D98)', () => {
 
     expect((await profile(user.id, device.access)).statusCode).toBe(401);
     expect((await login(user.email, PASSWORD)).statusCode).toBe(401);
-    // Finished from the mail alone: the address and the code, nothing read from the database.
-    const code = remember(codeFrom((await waitForMail(user.email)).text));
+    // Finished from the mail alone: nothing read from the database.
+    const token = remember(tokenFrom((await waitForMail(user.email)).text));
     expect(
       (
         await post('/auth/password/reset', {
-          email: user.email,
-          code,
+          token,
           newPassword: NEW_PASSWORD,
         })
       ).statusCode,

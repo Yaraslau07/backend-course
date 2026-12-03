@@ -1,13 +1,10 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsEmail, IsString, Matches, MaxLength } from 'class-validator';
+import { IsEmail, IsString, MaxLength } from 'class-validator';
 
-import { AppException } from '@/core/errors/app.exception';
 import { EMAIL_MAX_LENGTH, normalizeEmail } from '@/modules/users/normalize';
 
 import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '../password-hasher';
-import type { ResetRef } from '../password-reset.service';
-import { Omittable } from './omittable';
 import { PasswordPolicy } from './password-policy';
 
 /** Issue #25 (D97): the address to send a reset to. The answer is the same whether it exists. */
@@ -19,31 +16,12 @@ export class PasswordForgotDto {
   email!: string;
 }
 
-/**
- * Exactly one variant: `email` + `code` (OTP), or `token` (magic link), plus the new password. A
- * code is named by the account's email, not a challenge id, so forgot never hands one out (D97).
- */
+/** The link's token and the new password (D97, D100: reset is by link only). */
 export class PasswordResetDto {
-  @ApiPropertyOptional({
-    example: 'user@example.com',
-    description: 'OTP: the address the code was sent to.',
-  })
-  @Omittable()
-  @Transform(({ value }) => normalizeEmail(value))
-  @IsEmail()
-  @MaxLength(EMAIL_MAX_LENGTH)
-  email?: string;
-
-  @ApiPropertyOptional({ example: '048213' })
-  @Omittable()
-  @Matches(/^\d{6}$/)
-  code?: string;
-
-  @ApiPropertyOptional({ description: 'Magic link: from the link fragment.' })
-  @Omittable()
+  @ApiProperty({ description: 'The `token` from the link fragment.' })
   @IsString()
   @MaxLength(200)
-  token?: string;
+  token!: string;
 
   @ApiProperty({
     example: 'new horse 2',
@@ -54,15 +32,4 @@ export class PasswordResetDto {
   @IsString()
   @PasswordPolicy()
   newPassword!: string;
-}
-
-export function resetRef(dto: PasswordResetDto): ResetRef {
-  const otp = dto.email !== undefined && dto.code !== undefined;
-  const link = dto.token !== undefined;
-  const partial = (dto.email !== undefined) !== (dto.code !== undefined);
-  if (otp === link || partial)
-    throw new AppException('validation_failed', {
-      errors: [{ field: 'body', rules: ['exactlyOneVariant'] }],
-    });
-  return link ? { token: dto.token! } : { email: dto.email!, code: dto.code! };
 }

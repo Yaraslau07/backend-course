@@ -221,18 +221,19 @@ describe('transactional profile changes', () => {
       actor,
       'admin_override',
     );
-    expect(s.challenges.consumeOutstanding).toHaveBeenCalledWith(
-      expect.anything(),
+    // Every open challenge, so none survives an unblock (D100).
+    for (const scenario of [
       'login',
-      actor,
-      'user_inactive',
-    );
-    expect(s.challenges.consumeOutstanding).toHaveBeenCalledWith(
-      expect.anything(),
       'email_change',
-      actor,
-      'user_inactive',
-    );
+      'deletion',
+      'password_reset',
+    ])
+      expect(s.challenges.consumeOutstanding).toHaveBeenCalledWith(
+        expect.anything(),
+        scenario,
+        actor,
+        'user_inactive',
+      );
     expect(s.sql).toHaveBeenCalledWith(
       expect.stringContaining('version = version + 1'),
     );
@@ -508,10 +509,10 @@ describe('step-up and notices for email change (issue #27)', () => {
       s.transaction.mock.invocationCallOrder[0],
     );
   });
-  it('ends secrets mailed to the old address: open login and deletion challenges, inside the savepoint', async () => {
+  it('ends secrets mailed to the old address: open login, deletion and reset challenges, inside the savepoint (D100)', async () => {
     const s = setup();
     await confirm(s);
-    for (const scenario of ['login', 'deletion'])
+    for (const scenario of ['login', 'deletion', 'password_reset'])
       expect(s.challenges.consumeOutstanding).toHaveBeenCalledWith(
         expect.anything(),
         scenario,

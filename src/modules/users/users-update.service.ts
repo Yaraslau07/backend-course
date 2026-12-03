@@ -159,18 +159,19 @@ export class UsersUpdateService {
         );
         if (statusChanged && input.status === 'blocked') {
           await assertRbacManagerRemains(manager);
-          await this.challenges.consumeOutstanding(
-            manager,
+          // Every open challenge ends with the block, so none survives an unblock (D100).
+          for (const scenario of [
             'login',
-            row.id,
-            'user_inactive',
-          );
-          await this.challenges.consumeOutstanding(
-            manager,
             'email_change',
-            row.id,
-            'user_inactive',
-          );
+            'deletion',
+            'password_reset',
+          ] as const)
+            await this.challenges.consumeOutstanding(
+              manager,
+              scenario,
+              row.id,
+              'user_inactive',
+            );
         }
         if (statusChanged) {
           await manager.query(
@@ -325,9 +326,14 @@ export class UsersUpdateService {
             [actor, checked.value.newEmail],
           );
           // Secrets already mailed to the old address must die with it: an open login challenge
-          // would otherwise sign in whoever holds the old mailbox, at the new session version.
-          // Inside the savepoint, so an email_conflict rolls this back too.
-          for (const scenario of ['login', 'deletion'] as const)
+          // would otherwise sign in whoever holds the old mailbox, at the new session version,
+          // and an open reset link would let them set the password (D100). Inside the savepoint,
+          // so an email_conflict rolls this back too.
+          for (const scenario of [
+            'login',
+            'deletion',
+            'password_reset',
+          ] as const)
             await this.challenges.consumeOutstanding(
               manager,
               scenario,
