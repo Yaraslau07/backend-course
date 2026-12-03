@@ -12,7 +12,6 @@ import { RateLimit } from '@/core/rate-limit/rate-limit.decorator';
 
 import {
   PasswordForgotDto,
-  PasswordResendDto,
   PasswordResetDto,
   resetRef,
 } from './dto/password-reset.dto';
@@ -30,22 +29,10 @@ export class PasswordResetController {
   @HttpCode(202)
   @ApiOperation({
     summary:
-      'Mail a password-reset code or link. Always 202 with a challengeId, whether or not the account exists',
+      'Mail a password-reset code or link. Always the same 202, whether or not the account exists; ask again after 60 s for a new mail',
   })
-  forgot(@Body() dto: PasswordForgotDto): Promise<Record<string, unknown>> {
+  forgot(@Body() dto: PasswordForgotDto): Record<string, unknown> {
     return this.passwords.forgot(dto.email);
-  }
-
-  @Post('forgot/resend')
-  @Public()
-  @RateLimit('password_reset_ip')
-  @HttpCode(202)
-  @ApiOperation({
-    summary:
-      'Send the reset mail again (at most once per 60 s; extra requests are accepted silently)',
-  })
-  resend(@Body() dto: PasswordResendDto): Promise<Record<string, unknown>> {
-    return this.passwords.resend(dto.challengeId);
   }
 
   @Post('reset')
@@ -54,7 +41,7 @@ export class PasswordResetController {
   @HttpCode(204)
   @ApiOperation({
     summary:
-      'Set a new password with the code or link. Signs out every session; does not sign in',
+      'Set a new password with email + code, or the link token. Signs out every session; does not sign in',
   })
   @ApiResponse({
     status: 400,

@@ -114,29 +114,29 @@ POST {{baseUrl}}/auth/logout
 POST {{baseUrl}}/auth/logout
 Origin: https://evil.example
 
-# --- Forgot password (issue #25, D97). Every forgot/resend answers the same 202, real account or not.
-@resetChallengeId = <challengeId-from-forgot-202>
+# --- Forgot password (issue #25, D97). Forgot answers the same 202 for any email, with no id.
 
-### Forgot: 202 with a challengeId; the code goes to the address only if it has an active account
+### Forgot: always the same 202; the code goes to the address only if it has an active account.
+# Ask again after 60 s for a new code (the old one stops working).
 POST {{baseUrl}}/auth/password/forgot
 Content-Type: application/json
 
 {"email": "user@example.com"}
 
-### Resend the reset mail (after 60 s; earlier requests are accepted and send nothing)
-POST {{baseUrl}}/auth/password/forgot/resend
-Content-Type: application/json
-
-{"challengeId": "{{resetChallengeId}}"}
-
-### Reset with the code: 204, no cookies; every session is signed out, log in with the new password
+### Reset with the email and the code: 204, no cookies; every session is signed out, log in with the new password
 POST {{baseUrl}}/auth/password/reset
 Content-Type: application/json
 
-{"challengeId": "{{resetChallengeId}}", "code": "123456", "newPassword": "new horse 2"}
+{"email": "user@example.com", "code": "123456", "newPassword": "new horse 2"}
+
+### Reset with a magic link (PASSWORD_RESET_METHOD=magic_link): the token from the link fragment
+POST {{baseUrl}}/auth/password/reset
+Content-Type: application/json
+
+{"token": "<token-from-link>", "newPassword": "new horse 2"}
 
 ### A wrong, expired or unknown code: always 400 invalid_challenge
 POST {{baseUrl}}/auth/password/reset
 Content-Type: application/json
 
-{"challengeId": "00000000-0000-4000-8000-000000000000", "code": "000000", "newPassword": "new horse 2"}
+{"email": "nobody@example.com", "code": "000000", "newPassword": "new horse 2"}

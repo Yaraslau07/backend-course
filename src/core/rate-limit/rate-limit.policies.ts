@@ -71,7 +71,13 @@ export const RATE_LIMIT_POLICIES = {
     by: 'ip',
     limit: 30,
     windowSeconds: 60,
-    spec: 'D97 password reset and resend: 30 requests per IP per minute, the login number',
+    spec: 'D97 password reset: 30 requests per IP per minute, the login number',
+  },
+  password_change_user: {
+    by: 'user',
+    limit: 10,
+    windowSeconds: 3600,
+    spec: 'D96 password changes: 10 per user per hour (each costs two argon2 hashes); failures also count toward reauth_failures',
   },
   password_admin_reset_user: {
     by: 'user',

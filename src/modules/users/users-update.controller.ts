@@ -210,6 +210,7 @@ export class UsersUpdateController {
   @Post('password')
   @HttpCode(204)
   @RequirePermission('users', 'update')
+  @RateLimit('password_change_user')
   @ApiOperation({
     summary:
       'Change your password (self only, current password required). Signs out every other session and sets a new cookie pair',

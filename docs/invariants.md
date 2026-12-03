@@ -47,7 +47,7 @@ Shared semantics. Each scenario has **its own HMAC key**.
 - Mail goes through `MailService.sendChallenge()` (2 s limit). A failure is `MailUnavailableError` (a 503); flows catch it to add the safe fields below (D33).
 - Commit **before** SMTP. If SMTP fails after the commit, return `503` with `confirmationRequired`, `method`, the id and `retryAfterSeconds`, and keep the challenge. The secret is never in a response.
 - Responses: `202 { confirmationRequired: true, method, attemptId|challengeId, expiresInSeconds: 600, resendAfterSeconds: 60 }`.
-- **Password reset is the exception (D97):** forgot and resend always answer that `202` (a decoy id for an email without an active account, nothing sent within the cooldown or over the budget, the mail sent after the answer and never a `503`), and every reset refusal is `400 invalid_challenge`, so no answer tells whether an account exists.
+- **Password reset is the exception (D97):** forgot answers one fixed `202` for every email, with no challenge id, before any lookup (the challenge and mail follow, or nothing does); a code is entered with the email; every reset refusal is `400 invalid_challenge`. No answer tells whether an account exists.
 - Use claim-then-act for single-use consumption: a conditional `UPDATE … WHERE consumed_at IS NULL`, then check `affected`.
 
 ## Authorization chain (every protected route)

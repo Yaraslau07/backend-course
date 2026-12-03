@@ -25,13 +25,6 @@ const ISSUED = {
   method: 'otp',
   secret: '123456',
 };
-const BODY_KEYS = [
-  'challengeId',
-  'confirmationRequired',
-  'expiresInSeconds',
-  'method',
-  'resendAfterSeconds',
-];
 
 interface Options {
   user?: { id: string; email: string; status: string } | null;
@@ -130,16 +123,26 @@ beforeEach(() => {
 afterEach(() => jest.restoreAllMocks());
 
 describe('PasswordResetService.forgot (D97)', () => {
-  it('issues a challenge for an active user, counts the mail and sends it', async () => {
-    const s = setup();
-    const body = await s.service.forgot(EMAIL);
+  const OUTSTANDING = {
+    id: CHALLENGE,
+    method: 'otp',
+    outstanding: true,
+    age: 90,
+  };
 
-    expect(Object.keys(body).sort()).toEqual(BODY_KEYS);
-    expect(body).toMatchObject({
-      challengeId: CHALLENGE,
-      method: 'otp',
+  it('answers before any lookup, then issues a challenge for an active user, counts the mail and sends it', async () => {
+    const s = setup();
+    const body = s.service.forgot(EMAIL);
+
+    expect(body).toEqual({
       confirmationRequired: true,
+      method: 'otp',
+      expiresInSeconds: 600,
+      resendAfterSeconds: 60,
     });
+    // The answer is built before the database is touched, so its timing reveals nothing.
+    expect(s.query).not.toHaveBeenCalled();
+    await flush();
     expect(s.query.mock.calls[0][0]).toMatch(
       /FROM users WHERE email = \$1 FOR UPDATE/,
     );
@@ -157,153 +160,86 @@ describe('PasswordResetService.forgot (D97)', () => {
     expect(s.challenges.deliver).toHaveBeenCalledWith(EMAIL, ISSUED);
   });
 
-  it.each([
-    ['an unknown email', null],
-    ['a blocked user', { id: USER, email: EMAIL, status: 'blocked' }],
-    ['a pending user', { id: USER, email: EMAIL, status: 'pending' }],
-  ])(
-    'answers %s with the same body and a fresh decoy id, touching nothing',
-    async (_, user) => {
-      const s = setup({ user });
-      const first = await s.service.forgot(EMAIL);
-      const second = await s.service.forgot(EMAIL);
+  it('gives every email the identical body: no challenge id, nothing to compare', () => {
+    const real = setup().service.forgot(EMAIL);
+    const unknown = setup({ user: null }).service.forgot('nobody@example.com');
+    expect(unknown).toEqual(real);
+    expect(real).not.toHaveProperty('challengeId');
+  });
 
-      expect(Object.keys(first).sort()).toEqual(BODY_KEYS);
-      expect(first.challengeId).toMatch(/^[0-9a-f-]{36}$/);
-      expect(first.challengeId).not.toBe(second.challengeId);
-      expect(first.challengeId).not.toBe(CHALLENGE);
-      expect(s.limiter.consume).not.toHaveBeenCalled();
-      expect(s.challenges.issue).not.toHaveBeenCalled();
-      await flush();
-      expect(s.challenges.deliver).not.toHaveBeenCalled();
-    },
-  );
-
-  it('within 60 s of the last mail, answers with the outstanding challenge and sends nothing', async () => {
-    const s = setup({
-      latest: { id: CHALLENGE, method: 'otp', outstanding: true, age: 12 },
-    });
-    expect(await s.service.forgot(EMAIL)).toMatchObject({
-      challengeId: CHALLENGE,
-    });
-    expect(s.challenges.issue).not.toHaveBeenCalled();
-    expect(s.limiter.consume).not.toHaveBeenCalled();
+  it.each<[string, Options]>([
+    ['an unknown email', { user: null }],
+    ['a blocked user', { user: { id: USER, email: EMAIL, status: 'blocked' } }],
+    ['a pending user', { user: { id: USER, email: EMAIL, status: 'pending' } }],
+    ['a mail sent less than 60 s ago', { latest: { ...OUTSTANDING, age: 12 } }],
+    ['an exhausted mail budget', { budget: false, latest: OUTSTANDING }],
+  ])('sends nothing for %s', async (_, options) => {
+    const s = setup(options);
+    s.service.forgot(EMAIL);
     await flush();
+    await flush();
+    expect(s.challenges.issue).not.toHaveBeenCalled();
     expect(s.challenges.deliver).not.toHaveBeenCalled();
   });
 
-  it('over the mail budget, still answers 202 (a 429 only for real accounts would reveal them)', async () => {
-    const s = setup({ budget: false });
-    const body = await s.service.forgot(EMAIL);
-    expect(Object.keys(body).sort()).toEqual(BODY_KEYS);
-    expect(s.challenges.issue).not.toHaveBeenCalled();
+  it('after the cooldown, a new request replaces the challenge with a new mail (the resend)', async () => {
+    const s = setup({ latest: OUTSTANDING });
+    s.service.forgot(EMAIL);
     await flush();
-    expect(s.challenges.deliver).not.toHaveBeenCalled();
+    await flush();
+    expect(s.challenges.issue).toHaveBeenCalled();
+    expect(s.challenges.deliver).toHaveBeenCalled();
   });
 
-  it('answers without waiting for the mail, and a lost mail is logged without the address', async () => {
+  it('never rejects: a lost mail or a database error is logged by category, without the address', async () => {
     const s = setup();
-    let fail!: (error: Error) => void;
-    s.challenges.deliver.mockReturnValue(
-      new Promise((_, reject) => (fail = reject)),
+    s.challenges.deliver.mockRejectedValue(
+      new AppException('service_unavailable'),
     );
-    await expect(s.service.forgot(EMAIL)).resolves.toBeDefined();
-
-    fail(new AppException('service_unavailable'));
+    s.service.forgot(EMAIL);
     await flush();
-    const entry = (warn.mock.calls as unknown[][]).find(
-      ([fields]) =>
-        (fields as { event?: string }).event === 'password_reset_mail',
-    )?.[0];
-    expect(entry).toMatchObject({ result: 'unavailable' });
+    await flush();
+    const failing = setup();
+    failing.transaction.mockRejectedValue(new Error('connection lost'));
+    failing.service.forgot(EMAIL);
+    await flush();
+
+    const entries = (warn.mock.calls as unknown[][])
+      .map(([fields]) => fields as { event?: string; category?: string })
+      .filter((fields) => fields.event === 'password_reset_mail');
+    expect(entries.map((e) => e.category)).toEqual([
+      'service_unavailable',
+      'unknown',
+    ]);
     expect(JSON.stringify(warn.mock.calls)).not.toContain(EMAIL);
   });
 });
 
-describe('PasswordResetService.resend (D97)', () => {
-  it('answers an unknown id with 202 and the same id, without a transaction', async () => {
-    const s = setup({ owner: null });
-    expect(await s.service.resend(CHALLENGE)).toMatchObject({
-      challengeId: CHALLENGE,
-    });
-    expect(s.transaction).not.toHaveBeenCalled();
-    await flush();
-    expect(s.challenges.deliver).not.toHaveBeenCalled();
-  });
-
-  it('resends an outstanding challenge after the cooldown, counting the mail', async () => {
-    const s = setup({
-      latest: { id: CHALLENGE, method: 'otp', outstanding: true, age: 61 },
-    });
-    expect(await s.service.resend(CHALLENGE)).toMatchObject({
-      challengeId: CHALLENGE,
-    });
-    expect(s.limiter.consume).toHaveBeenCalledWith(
-      'password_reset_emails',
-      [USER],
-      s.manager,
-    );
-    expect(s.challenges.resend).toHaveBeenCalledWith(
-      s.manager,
-      'password_reset',
-      { challengeId: CHALLENGE, userId: USER, userEligible: true },
-    );
-    await flush();
-    expect(s.challenges.deliver).toHaveBeenCalledWith(EMAIL, ISSUED);
-  });
-
-  it.each<[string, Options]>([
-    [
-      'within the cooldown',
-      { latest: { id: CHALLENGE, method: 'otp', outstanding: true, age: 5 } },
-    ],
-    [
-      'for a challenge that is no longer the latest',
-      { latest: { id: ADMIN, method: 'otp', outstanding: true, age: 90 } },
-    ],
-    [
-      'for a used challenge',
-      { latest: { id: CHALLENGE, method: 'otp', outstanding: false, age: 90 } },
-    ],
-    [
-      'for a user who is no longer active',
-      {
-        user: { id: USER, email: EMAIL, status: 'blocked' },
-        latest: { id: CHALLENGE, method: 'otp', outstanding: true, age: 90 },
-      },
-    ],
-    [
-      'over the mail budget',
-      {
-        budget: false,
-        latest: { id: CHALLENGE, method: 'otp', outstanding: true, age: 90 },
-      },
-    ],
-  ])('sends nothing %s, and still answers 202', async (_, options) => {
-    const s = setup(options);
-    expect(Object.keys(await s.service.resend(CHALLENGE)).sort()).toEqual(
-      BODY_KEYS,
-    );
-    expect(s.challenges.resend).not.toHaveBeenCalled();
-    await flush();
-    expect(s.challenges.deliver).not.toHaveBeenCalled();
-  });
-});
-
 describe('PasswordResetService.reset (D97)', () => {
-  const OTP = { challengeId: CHALLENGE, code: '123456' };
+  const OTP = { email: EMAIL, code: '123456' };
+  const OUTSTANDING = {
+    latest: { id: CHALLENGE, method: 'otp', outstanding: true, age: 30 },
+  };
 
-  it('sets the new password through the writer, after a confirmed and claimed challenge, then tells the owner', async () => {
-    const s = setup();
+  it("finds the user's outstanding challenge by email, then confirms, claims, writes and tells the owner", async () => {
+    const s = setup(OUTSTANDING);
     await expect(s.service.reset(OTP, 'new password 2')).resolves.toBe(
       undefined,
     );
 
     expect(s.hasher.hash).toHaveBeenCalledWith('new password 2');
+    expect(s.query.mock.calls[0][0]).toMatch(
+      /FROM users WHERE email = \$1 FOR UPDATE/,
+    );
     expect(s.challenges.confirm).toHaveBeenCalledWith(
       s.manager,
       'password_reset',
-      { ...OTP, userId: USER, userEligible: true },
+      {
+        challengeId: CHALLENGE,
+        code: '123456',
+        userId: USER,
+        userEligible: true,
+      },
     );
     expect(s.challenges.claim).toHaveBeenCalledWith(
       s.manager,
@@ -319,11 +255,49 @@ describe('PasswordResetService.reset (D97)', () => {
     expect(s.mail.sendNotice).toHaveBeenCalledWith(EMAIL, 'password_changed');
   });
 
-  it('hashes before looking anything up, so an unknown challenge takes as long as a real one', async () => {
-    const s = setup({ owner: null });
-    expect(await codeOf(() => s.service.reset(OTP, 'new password 2'))).toBe(
-      'invalid_challenge',
+  it('confirms a link by its token, locking the owner it names', async () => {
+    const s = setup();
+    await s.service.reset({ token: 'x.y' }, 'new password 2');
+    expect(s.challenges.findUserId).toHaveBeenCalledWith(
+      expect.anything(),
+      'password_reset',
+      { token: 'x.y' },
     );
+    expect(s.query.mock.calls[0][0]).toMatch(
+      /FROM users WHERE id = \$1 FOR UPDATE/,
+    );
+    expect(s.challenges.confirm).toHaveBeenCalledWith(
+      s.manager,
+      'password_reset',
+      { token: 'x.y', userId: USER, userEligible: true },
+    );
+  });
+
+  it.each<[string, Options]>([
+    ['an unknown email', { user: null, ...OUTSTANDING }],
+    ['no outstanding challenge', {}],
+    [
+      'a used challenge',
+      { latest: { id: CHALLENGE, method: 'otp', outstanding: false, age: 30 } },
+    ],
+  ])(
+    'hashes first, then answers %s with 400 invalid_challenge',
+    async (_, options) => {
+      const s = setup(options);
+      expect(await codeOf(() => s.service.reset(OTP, 'new password 2'))).toBe(
+        'invalid_challenge',
+      );
+      expect(s.hasher.hash).toHaveBeenCalled();
+      expect(s.challenges.confirm).not.toHaveBeenCalled();
+      expect(s.writer.replace).not.toHaveBeenCalled();
+    },
+  );
+
+  it('answers an unknown token with 400 without a transaction', async () => {
+    const s = setup({ owner: null });
+    expect(
+      await codeOf(() => s.service.reset({ token: 'x.y' }, 'new password 2')),
+    ).toBe('invalid_challenge');
     expect(s.hasher.hash).toHaveBeenCalled();
     expect(s.transaction).not.toHaveBeenCalled();
   });
@@ -341,7 +315,7 @@ describe('PasswordResetService.reset (D97)', () => {
   ])(
     'answers %s with 400 invalid_challenge, committing the counted attempt',
     async (_, error) => {
-      const s = setup({ confirm: { ok: false, error } });
+      const s = setup({ ...OUTSTANDING, confirm: { ok: false, error } });
       expect(await codeOf(() => s.service.reset(OTP, 'new password 2'))).toBe(
         'invalid_challenge',
       );
@@ -354,7 +328,7 @@ describe('PasswordResetService.reset (D97)', () => {
   );
 
   it('answers a lost claim with 400 and changes nothing', async () => {
-    const s = setup({ claim: false });
+    const s = setup({ ...OUTSTANDING, claim: false });
     expect(await codeOf(() => s.service.reset(OTP, 'new password 2'))).toBe(
       'invalid_challenge',
     );
@@ -362,12 +336,15 @@ describe('PasswordResetService.reset (D97)', () => {
   });
 
   it('lets only an active user confirm', async () => {
-    const s = setup({ user: { id: USER, email: EMAIL, status: 'blocked' } });
-    await codeOf(() => s.service.reset({ token: 'x.y' }, 'new password 2'));
+    const s = setup({
+      ...OUTSTANDING,
+      user: { id: USER, email: EMAIL, status: 'blocked' },
+    });
+    await codeOf(() => s.service.reset(OTP, 'new password 2'));
     expect(s.challenges.confirm).toHaveBeenCalledWith(
       s.manager,
       'password_reset',
-      { token: 'x.y', userId: USER, userEligible: false },
+      expect.objectContaining({ userEligible: false }),
     );
   });
 });
@@ -395,6 +372,17 @@ describe('PasswordResetService.adminReset (D98)', () => {
       s.challenges.issue.mock.invocationCallOrder[0],
     );
     expect(s.challenges.deliver).toHaveBeenCalledWith(EMAIL, ISSUED);
+  });
+
+  it('logs the stored user id, not the path text', async () => {
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    const s = setup();
+    await s.service.adminReset(ADMIN, USER.toUpperCase());
+    const entry = (log.mock.calls as unknown[][]).find(
+      ([fields]) =>
+        (fields as { event?: string }).event === 'password_admin_reset',
+    )?.[0];
+    expect(entry).toMatchObject({ actorUserId: ADMIN, targetUserId: USER });
   });
 
   it('reports a lost mail instead of failing: the reset is already committed', async () => {

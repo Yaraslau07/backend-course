@@ -1,11 +1,7 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import {
-  IsOptional,
-  IsString,
-  IsUUID,
-  Matches,
-  MaxLength,
-} from 'class-validator';
+import { IsString, IsUUID, Matches, MaxLength } from 'class-validator';
+
+import { Omittable } from './omittable';
 
 /** Exactly one variant: `attemptId` + `code` (OTP), or `token` (magic link). */
 export class RegistrationConfirmDto {
@@ -13,7 +9,7 @@ export class RegistrationConfirmDto {
     format: 'uuid',
     description: 'OTP: from the 202 response.',
   })
-  @IsOptional()
+  @Omittable()
   @IsUUID('all')
   attemptId?: string;
 
@@ -21,14 +17,14 @@ export class RegistrationConfirmDto {
     example: '048213',
     description: 'OTP: the six digits from the email.',
   })
-  @IsOptional()
+  @Omittable()
   @Matches(/^\d{6}$/)
   code?: string;
 
   @ApiPropertyOptional({
     description: 'Magic link: the `token` from the link fragment.',
   })
-  @IsOptional()
+  @Omittable()
   @IsString()
   @MaxLength(200)
   token?: string;

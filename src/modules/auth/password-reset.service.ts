@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
@@ -25,9 +25,8 @@ import { uuidOrNull } from '@/modules/users/user-ids';
 import { PasswordHasher } from './password-hasher';
 import { PasswordWriter } from './password-writer';
 
-export type ResetRef =
-  | { challengeId: string; code: string }
-  | { token: string };
+/** How a reset names its challenge: the account's email and the code, or the magic-link token. */
+export type ResetRef = { email: string; code: string } | { token: string };
 
 const SCENARIO = 'password_reset';
 const BUDGET = 'password_reset_emails';
@@ -38,26 +37,16 @@ interface UserRow {
   status: string;
 }
 
-/** What a forgot or resend request did. Only `send` mails; every kind answers the same 202. */
-type Attempt =
-  | { kind: 'send'; email: string; issued: IssuedChallenge }
-  | {
-      kind: 'quiet';
-      reason: string;
-      challengeId: string;
-      method: ChallengeMethod;
-    };
-
 /**
  * Issue #25. Forgot password (D97) and the admin reset (D98); the signed-in change is in the users
  * module, and all three write through `PasswordWriter` (D96).
  *
- * Forgot and resend never tell whether an account exists. Every request answers the same `202`
- * body; an email without an active account gets a random decoy `challengeId` that no reset can
- * use; a cooldown or an exhausted mail budget sends nothing instead of answering `429`; and the
- * mail is sent after the answer, so a real account doesn't answer more slowly. Every reset
- * refusal is the same `400 invalid_challenge`, so a decoy id can't be told from a real one by
- * guessing codes. Lock order: user → challenge.
+ * Forgot never tells whether an account exists. Its answer is the same fixed `202` for every
+ * email and carries no challenge id: a code is entered with the account's email, a link carries
+ * its own id. The answer is sent before any lookup: the challenge is issued and mailed afterwards,
+ * so a real account does no more work before answering than an unknown one, and a cooldown or an
+ * exhausted mail budget simply sends nothing. Every reset refusal is the same `400
+ * invalid_challenge`. Lock order: user → challenge.
  */
 @Injectable()
 export class PasswordResetService {
@@ -73,95 +62,60 @@ export class PasswordResetService {
     private readonly writer: PasswordWriter,
   ) {}
 
-  async forgot(email: string): Promise<Record<string, unknown>> {
-    const attempt = await this.db.transaction(
-      async (manager): Promise<Attempt> => {
-        const [user] = await manager.query<UserRow[]>(
-          `SELECT id, email, status FROM users WHERE email = $1 FOR UPDATE`,
-          [email],
-        );
-        if (user?.status !== 'active')
-          return this.decoy(user ? 'user_inactive' : 'not_found');
-        const latest = await this.challenges.latest(manager, SCENARIO, user.id);
-        const outstanding = latest?.outstanding ? latest : null;
-        // Within the cooldown the last mail is still on its way: answer with its challenge.
-        if (outstanding && outstanding.age < CHALLENGE_RESEND_SECONDS)
-          return this.quiet('cooldown', outstanding.id, outstanding.method);
-        if (!(await this.budget(manager, user.id)))
-          return outstanding
-            ? this.quiet('email_budget', outstanding.id, outstanding.method)
-            : this.decoy('email_budget');
-        const issued = await this.challenges.issue(manager, SCENARIO, {
-          userId: user.id,
-          method: this.method(),
-        });
-        // A refusal can only be the cooldown, ruled out above; stay quiet rather than reveal it.
-        if (!issued.ok) return this.decoy(issued.error.reason);
-        return { kind: 'send', email: user.email, issued: issued.value };
-      },
-    );
-    return this.answer('password_forgot', attempt);
-  }
-
-  async resend(challengeId: string): Promise<Record<string, unknown>> {
-    const userId = await this.challenges.findUserId(this.db.manager, SCENARIO, {
-      challengeId,
-    });
-    if (!userId)
-      return this.answer(
-        'password_forgot_resend',
-        this.quiet('not_found', challengeId, this.method()),
-      );
-    const attempt = await this.db.transaction(
-      async (manager): Promise<Attempt> => {
-        const user = await this.lockUser(manager, userId);
-        const latest = await this.challenges.latest(manager, SCENARIO, userId);
-        const method = latest?.method ?? this.method();
-        if (user?.status !== 'active')
-          return this.quiet('user_inactive', challengeId, method);
-        // Only the user's current, unused challenge is resent, and only after the cooldown: the
-        // engine would refuse the rest with codes a decoy can't give (409, 429).
-        if (latest?.id !== challengeId || !latest.outstanding)
-          return this.quiet('not_current', challengeId, method);
-        if (latest.age < CHALLENGE_RESEND_SECONDS)
-          return this.quiet('cooldown', challengeId, method);
-        if (!(await this.budget(manager, userId)))
-          return this.quiet('email_budget', challengeId, method);
-        const issued = await this.challenges.resend(manager, SCENARIO, {
-          challengeId,
-          userId,
-          userEligible: true,
-        });
-        if (!issued.ok)
-          return this.quiet(issued.error.reason, challengeId, method);
-        return { kind: 'send', email: user.email, issued: issued.value };
-      },
-    );
-    return this.answer('password_forgot_resend', attempt);
+  /** The same `202` body for every email; the work happens after the answer. */
+  forgot(email: string): Record<string, unknown> {
+    // Deferred, not just un-awaited: not even the first query runs before the answer is built.
+    setImmediate(() => void this.issueAndSend(email));
+    return {
+      confirmationRequired: true,
+      method: this.method(),
+      expiresInSeconds: CHALLENGE_TTL_SECONDS,
+      resendAfterSeconds: CHALLENGE_RESEND_SECONDS,
+    };
   }
 
   /**
    * `204`, or `400 invalid_challenge` for every refusal. The new password is hashed first, before
-   * the challenge is even looked up, so an unknown challenge costs as much time as a real one; and
+   * the challenge is even looked up, so an unknown one costs as much time as a real one; and
    * outside any transaction (D40). The reset doesn't sign in: the user logs in with the new
    * password (D97).
    */
   async reset(ref: ResetRef, newPassword: string): Promise<void> {
     const hash = await this.hasher.hash(newPassword);
-    const userId = await this.challenges.findUserId(
-      this.db.manager,
-      SCENARIO,
-      ref,
-    );
-    if (!userId) this.refuseReset('not_found');
+    let tokenOwner: string | null = null;
+    if ('token' in ref) {
+      tokenOwner = await this.challenges.findUserId(
+        this.db.manager,
+        SCENARIO,
+        ref,
+      );
+      if (!tokenOwner) this.refuseReset('not_found');
+    }
 
     const outcome = await this.db.transaction(
-      async (manager): Promise<Outcome<{ email: string }>> => {
-        const user = await this.lockUser(manager, userId);
+      async (manager): Promise<Outcome<{ userId: string; email: string }>> => {
+        const user =
+          'token' in ref
+            ? await this.lockUser(manager, 'id', tokenOwner)
+            : await this.lockUser(manager, 'email', ref.email);
+        if (!user) return this.notFound();
+        let challengeId: string | undefined;
+        if ('email' in ref) {
+          // A code names the user's one outstanding reset challenge (one per user, D13).
+          const latest = await this.challenges.latest(
+            manager,
+            SCENARIO,
+            user.id,
+          );
+          if (!latest?.outstanding) return this.notFound();
+          challengeId = latest.id;
+        }
         const checked = await this.challenges.confirm(manager, SCENARIO, {
-          ...ref,
-          userId,
-          userEligible: user?.status === 'active',
+          ...('token' in ref
+            ? { token: ref.token }
+            : { challengeId: challengeId!, code: ref.code }),
+          userId: user.id,
+          userEligible: user.status === 'active',
         });
         // Returned, not thrown: a wrong code's counted attempt must commit (D38).
         if (!checked.ok) return checked;
@@ -177,17 +131,17 @@ export class PasswordResetService {
             ok: false,
             error: new ChallengeRejected('invalid_challenge', 'claim_lost'),
           };
-        await this.writer.replace(manager, userId, hash);
-        return { ok: true, value: { email: user!.email } };
+        await this.writer.replace(manager, user.id, hash);
+        return { ok: true, value: { userId: user.id, email: user.email } };
       },
     );
-    if (!outcome.ok) this.refuseReset(outcome.error.reason, userId);
+    if (!outcome.ok) this.refuseReset(outcome.error.reason, tokenOwner);
 
     this.logger.log(
       {
         event: 'password_reset',
         result: 'success',
-        userId,
+        userId: outcome.value.userId,
         sessionsRevoked: true,
       },
       'password reset',
@@ -198,9 +152,10 @@ export class PasswordResetService {
   /**
    * D98: the guard has checked `users:update_any`. The password is replaced by the hash of a
    * random secret nobody keeps, so the old one stops working (someone who stole it can't just log
-   * in again); every session ends; the user gets a reset challenge by mail. The admin never sees
-   * or picks a password and gets no challenge id. The reset is committed before the mail, so a
-   * lost mail is reported (`emailSent: false`), not a failure: the user can still use forgot.
+   * in again); every session ends; the user gets a reset challenge by mail and finishes it with
+   * their email and the code, or the link. The admin never sees or picks a password and gets no
+   * challenge id. The reset is committed before the mail, so a lost mail is reported
+   * (`emailSent: false`), not a failure: the user can still use forgot.
    */
   async adminReset(
     actor: string,
@@ -210,23 +165,23 @@ export class PasswordResetService {
     const unusable = await this.hasher.hash(
       randomBytes(32).toString('base64url'),
     );
-    const { email, issued } = await this.db.transaction(async (manager) => {
-      const user = await this.lockUser(manager, uuidOrNull(target));
-      if (!user) throw new AppException('not_found');
-      if (user.status !== 'active') throw new AppException('conflict');
-      await this.writer.replace(manager, user.id, unusable);
+    const { user, issued } = await this.db.transaction(async (manager) => {
+      const row = await this.lockUser(manager, 'id', uuidOrNull(target));
+      if (!row) throw new AppException('not_found');
+      if (row.status !== 'active') throw new AppException('conflict');
+      await this.writer.replace(manager, row.id, unusable);
       // The writer consumed any earlier reset challenge, so a new one can always be issued.
       const created = await this.challenges.issue(manager, SCENARIO, {
-        userId: user.id,
+        userId: row.id,
         method: this.method(),
       });
       if (!created.ok) throw created.error;
-      return { email: user.email, issued: created.value };
+      return { user: row, issued: created.value };
     });
 
     let emailSent = true;
     try {
-      await this.challenges.deliver(email, issued);
+      await this.challenges.deliver(user.email, issued);
     } catch (error) {
       emailSent = false;
       this.mailLost(error);
@@ -236,7 +191,8 @@ export class PasswordResetService {
         event: 'password_admin_reset',
         result: 'success',
         actorUserId: actor,
-        targetUserId: target,
+        // The stored id, not the path text: the same form every other event logs (D51).
+        targetUserId: user.id,
         sessionsRevoked: true,
         emailSent,
       },
@@ -247,72 +203,79 @@ export class PasswordResetService {
 
   /* ---------- internals ---------- */
 
+  /**
+   * After the answer: an active account gets a challenge and its mail, unless one went out in the
+   * last 60 s (that one is still valid) or the user's 5 mails an hour are used up. Never rejects:
+   * a failure is logged by category, never with the address.
+   */
+  private async issueAndSend(email: string): Promise<void> {
+    try {
+      const attempt = await this.db.transaction(
+        async (
+          manager,
+        ): Promise<{ issued: IssuedChallenge; to: string } | string> => {
+          const user = await this.lockUser(manager, 'email', email);
+          if (!user) return 'not_found';
+          if (user.status !== 'active') return 'user_inactive';
+          const latest = await this.challenges.latest(
+            manager,
+            SCENARIO,
+            user.id,
+          );
+          if (latest?.outstanding && latest.age < CHALLENGE_RESEND_SECONDS)
+            return 'cooldown';
+          const slot = await this.limiter.consume(BUDGET, [user.id], manager);
+          if (!slot.allowed) return 'email_budget';
+          const issued = await this.challenges.issue(manager, SCENARIO, {
+            userId: user.id,
+            method: this.method(),
+          });
+          return issued.ok
+            ? { issued: issued.value, to: user.email }
+            : issued.error.reason;
+        },
+      );
+      if (typeof attempt === 'string') {
+        this.event('not_sent', attempt);
+        return;
+      }
+      await this.challenges.deliver(attempt.to, attempt.issued);
+      this.event('sent');
+    } catch (error) {
+      this.mailLost(error);
+    }
+  }
+
+  private event(result: 'sent' | 'not_sent', reason?: string): void {
+    this.logger.log(
+      { event: 'password_forgot', result, ...(reason ? { reason } : {}) },
+      'password reset requested',
+    );
+  }
+
   private method(): ChallengeMethod {
     return this.config.get('PASSWORD_RESET_METHOD');
   }
 
   private async lockUser(
     manager: EntityManager,
-    id: string | null,
+    by: 'id' | 'email',
+    value: string | null,
   ): Promise<UserRow | undefined> {
     const [user] = await manager.query<UserRow[]>(
-      `SELECT id, email, status FROM users WHERE id = $1 FOR UPDATE`,
-      [id],
+      by === 'id'
+        ? `SELECT id, email, status FROM users WHERE id = $1 FOR UPDATE`
+        : `SELECT id, email, status FROM users WHERE email = $1 FOR UPDATE`,
+      [value],
     );
     return user;
   }
 
-  /** One of the user's 5 reset mails an hour, counted in the transaction that issues it. */
-  private async budget(
-    manager: EntityManager,
-    userId: string,
-  ): Promise<boolean> {
-    return (await this.limiter.consume(BUDGET, [userId], manager)).allowed;
-  }
-
-  private decoy(reason: string): Attempt {
-    return this.quiet(reason, randomUUID(), this.method());
-  }
-
-  private quiet(
-    reason: string,
-    challengeId: string,
-    method: ChallengeMethod,
-  ): Attempt {
-    return { kind: 'quiet', reason, challengeId, method };
-  }
-
-  /** The one 202 body every forgot and resend gets, with the same keys whatever happened. */
-  private answer(event: string, attempt: Attempt): Record<string, unknown> {
-    const [challengeId, method] =
-      attempt.kind === 'send'
-        ? [attempt.issued.id, attempt.issued.method]
-        : [attempt.challengeId, attempt.method];
-    this.logger.log(
-      {
-        event,
-        result: attempt.kind === 'send' ? 'sent' : 'not_sent',
-        ...(attempt.kind === 'quiet' ? { reason: attempt.reason } : {}),
-      },
-      'password reset requested',
-    );
-    // Not awaited: the answer must not wait for SMTP, or its timing would reveal the account.
-    if (attempt.kind === 'send') void this.send(attempt.email, attempt.issued);
+  private notFound(): Outcome<never> {
     return {
-      confirmationRequired: true,
-      method,
-      challengeId,
-      expiresInSeconds: CHALLENGE_TTL_SECONDS,
-      resendAfterSeconds: CHALLENGE_RESEND_SECONDS,
+      ok: false,
+      error: new ChallengeRejected('invalid_challenge', 'not_found'),
     };
-  }
-
-  private async send(email: string, issued: IssuedChallenge): Promise<void> {
-    try {
-      await this.challenges.deliver(email, issued);
-    } catch (error) {
-      this.mailLost(error);
-    }
   }
 
   private mailLost(error: unknown): void {
@@ -342,9 +305,14 @@ export class PasswordResetService {
     }
   }
 
-  private refuseReset(reason: string, userId?: string): never {
+  private refuseReset(reason: string, userId?: string | null): never {
     this.logger.warn(
-      { event: 'password_reset', result: 'refused', reason, userId },
+      {
+        event: 'password_reset',
+        result: 'refused',
+        reason,
+        ...(userId ? { userId } : {}),
+      },
       'password reset refused',
     );
     throw new ChallengeRejected('invalid_challenge', reason);

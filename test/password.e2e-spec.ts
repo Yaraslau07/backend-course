@@ -217,14 +217,13 @@ describe('forgot password (D97)', () => {
     return createUser(app, { email });
   }
 
-  it('mails a code; the reset sets the new password, signs out every session, and does not sign in', async () => {
+  it('mails a code; the reset with email + code sets the new password, signs out every session, and does not sign in', async () => {
     const user = await person();
     const device = rememberPair(await pairFor(app, user.id));
 
     const res = await forgot(user.email);
     expect(res.statusCode).toBe(202);
-    const body = res.json<Record<string, unknown>>();
-    expect(body).toMatchObject({
+    expect(res.json()).toEqual({
       confirmationRequired: true,
       method: 'otp',
       expiresInSeconds: 600,
@@ -233,7 +232,7 @@ describe('forgot password (D97)', () => {
     const code = remember(codeFrom((await waitForMail(user.email)).text));
 
     const done = await reset({
-      challengeId: body.challengeId,
+      email: user.email,
       code,
       newPassword: NEW_PASSWORD,
     });
@@ -248,7 +247,7 @@ describe('forgot password (D97)', () => {
     expect(
       (
         await reset({
-          challengeId: body.challengeId,
+          email: user.email,
           code,
           newPassword: `${NEW_PASSWORD}x`,
         })
@@ -283,22 +282,23 @@ describe('forgot password (D97)', () => {
         ).email,
     ],
   ])(
-    'answers %s exactly like a real account, and sends nothing',
+    'answers %s with the very same body as a real account, twice in a row, and sends nothing',
     async (_, make) => {
       const email = await make();
       const real = await person();
 
-      const decoy = await forgot(email);
-      const genuine = await forgot(real.email);
-      expect(decoy.statusCode).toBe(202);
-      expect(Object.keys(decoy.json<object>()).sort()).toEqual(
-        Object.keys(genuine.json<object>()).sort(),
-      );
-      const { challengeId } = decoy.json<{ challengeId: string }>();
-      expect(challengeId).toMatch(/^[0-9a-f-]{36}$/);
+      const answers = [
+        await forgot(email),
+        await forgot(email),
+        await forgot(real.email),
+        await forgot(real.email),
+      ];
+      for (const res of answers) expect(res.statusCode).toBe(202);
+      const bodies = answers.map((res) => res.json<object>());
+      for (const body of bodies) expect(body).toEqual(bodies[0]);
 
       const refused = await reset({
-        challengeId,
+        email,
         code: '123456',
         newPassword: NEW_PASSWORD,
       });
@@ -309,48 +309,50 @@ describe('forgot password (D97)', () => {
     },
   );
 
-  it('a second request within 60 s answers with the same challenge and sends no second mail', async () => {
+  it('a second request within 60 s sends no second mail; after the cooldown it sends a new code and the old one stops working', async () => {
     const user = await person();
-    const first = (await forgot(user.email)).json<{ challengeId: string }>();
-    await waitForMail(user.email);
-    const second = await forgot(user.email);
-    expect(second.statusCode).toBe(202);
-    expect(second.json()).toMatchObject({ challengeId: first.challengeId });
+    await forgot(user.email);
+    const first = remember(codeFrom((await waitForMail(user.email)).text));
+    await forgot(user.email);
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(await countMail(user.email)).toBe(1);
-  });
 
-  it('resend answers 202 for real and decoy ids alike', async () => {
-    const user = await person();
-    const { challengeId } = (await forgot(user.email)).json<{
-      challengeId: string;
-    }>();
-    await waitForMail(user.email);
     await db.query(
-      `UPDATE password_reset_challenges SET last_sent_at = last_sent_at - interval '61 seconds' WHERE id = $1`,
-      [challengeId],
+      `UPDATE password_reset_challenges SET last_sent_at = last_sent_at - interval '61 seconds' WHERE user_id = $1`,
+      [user.id],
     );
-    const real = await post('/auth/password/forgot/resend', { challengeId });
-    expect(real.statusCode).toBe(202);
-    expect(real.json()).toMatchObject({ challengeId });
+    await forgot(user.email);
     await waitForMailCount(user.email, 2);
-
-    const decoy = await post('/auth/password/forgot/resend', {
-      challengeId: randomUUID(),
-    });
-    expect(decoy.statusCode).toBe(202);
+    const second = remember(codeFrom((await waitForMail(user.email)).text));
+    if (first !== second)
+      expect(
+        (
+          await reset({
+            email: user.email,
+            code: first,
+            newPassword: NEW_PASSWORD,
+          })
+        ).statusCode,
+      ).toBe(400);
+    expect(
+      (
+        await reset({
+          email: user.email,
+          code: second,
+          newPassword: NEW_PASSWORD,
+        })
+      ).statusCode,
+    ).toBe(204);
   });
 
   it('counts wrong codes, and every refusal is the same 400 invalid_challenge', async () => {
     const user = await person();
-    const { challengeId } = (await forgot(user.email)).json<{
-      challengeId: string;
-    }>();
+    await forgot(user.email);
     const code = remember(codeFrom((await waitForMail(user.email)).text));
     const wrong = code === '000000' ? '111111' : '000000';
     for (let i = 0; i < 5; i++) {
       const res = await reset({
-        challengeId,
+        email: user.email,
         code: wrong,
         newPassword: NEW_PASSWORD,
       });
@@ -358,7 +360,11 @@ describe('forgot password (D97)', () => {
       expect(res.json()).toMatchObject({ code: 'invalid_challenge' });
     }
     // The 5 attempts are used up: even the right code no longer works.
-    const res = await reset({ challengeId, code, newPassword: NEW_PASSWORD });
+    const res = await reset({
+      email: user.email,
+      code,
+      newPassword: NEW_PASSWORD,
+    });
     expect(res.statusCode).toBe(400);
     expect(res.json()).toMatchObject({ code: 'invalid_challenge' });
     expect((await login(user.email, PASSWORD)).statusCode).toBe(204);
@@ -366,10 +372,22 @@ describe('forgot password (D97)', () => {
 
   it('checks the new password against the policy before anything else', async () => {
     const res = await reset({
-      challengeId: randomUUID(),
+      email: remember(`policy-${randomUUID()}@example.com`),
       code: '123456',
       newPassword: 'short1',
     });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ code: 'validation_failed' });
+  });
+
+  it.each([
+    ['a null token', { token: null }],
+    ['a null email', { email: null, code: '123456' }],
+    ['a null code', { email: 'x@example.com', code: null }],
+    ['both variants', { email: 'x@example.com', code: '123456', token: 'a.b' }],
+    ['no variant', {}],
+  ])('answers %s with 400 validation_failed, never 500', async (_, body) => {
+    const res = await reset({ ...body, newPassword: NEW_PASSWORD });
     expect(res.statusCode).toBe(400);
     expect(res.json()).toMatchObject({ code: 'validation_failed' });
   });
@@ -393,18 +411,27 @@ describe('forgot password (D97)', () => {
       `INSERT INTO login_challenges (user_id, method, secret_hash) VALUES ($1, 'otp', decode(repeat('00', 32), 'hex'))`,
       [user.id],
     );
-    const { challengeId } = (await forgot(user.email)).json<{
-      challengeId: string;
-    }>();
+    await forgot(user.email);
     const code = remember(codeFrom((await waitForMail(user.email)).text));
     expect(
-      (await reset({ challengeId, code, newPassword: NEW_PASSWORD }))
+      (await reset({ email: user.email, code, newPassword: NEW_PASSWORD }))
         .statusCode,
     ).toBe(204);
     expect(await challengesOf('login_challenges', user.id)).toEqual([
       expect.objectContaining({ consumed_reason: 'replaced' }),
     ]);
   });
+});
+
+describe('null variant fields on the other confirm routes (issue #25 review)', () => {
+  it.each(['/auth/login/confirm', '/auth/register/confirm'])(
+    '%s answers { token: null } with 400, never 500',
+    async (url) => {
+      const res = await post(url, { token: null });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ code: 'validation_failed' });
+    },
+  );
 });
 
 describe('POST /admin/users/:userId/password-reset (D98)', () => {
@@ -426,16 +453,12 @@ describe('POST /admin/users/:userId/password-reset (D98)', () => {
 
     expect((await profile(user.id, device.access)).statusCode).toBe(401);
     expect((await login(user.email, PASSWORD)).statusCode).toBe(401);
-    const mail = await waitForMail(user.email);
-    const code = remember(codeFrom(mail.text));
-    const [challenge] = await challengesOf(
-      'password_reset_challenges',
-      user.id,
-    );
+    // Finished from the mail alone: the address and the code, nothing read from the database.
+    const code = remember(codeFrom((await waitForMail(user.email)).text));
     expect(
       (
         await post('/auth/password/reset', {
-          challengeId: challenge.id,
+          email: user.email,
           code,
           newPassword: NEW_PASSWORD,
         })
