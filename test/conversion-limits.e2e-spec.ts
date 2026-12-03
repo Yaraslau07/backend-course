@@ -287,3 +287,102 @@ describe('a full pool turns conversions away before they start (D102)', () => {
     expect(busyLine).toMatchObject({ userId: waiting.id });
   });
 });
+
+describe("one user's share of the pool (D104) and the pending quota (D105)", () => {
+  let app: NestFastifyApplication;
+
+  beforeAll(async () => {
+    ({ app } = await createTestApp({
+      logs,
+      imports: [TransformProbeModule],
+      env: {
+        TRANSFORMATION_TEMP_DIR: temp,
+        TRANSFORMATION_WORKER_THREADS: '2',
+        TRANSFORMATION_QUEUE_SIZE: '2',
+        CONVERSION_MAX_CONCURRENT_PER_USER: '1',
+        // Two conversions per user: the refusal must give its hit back, or the last one is 429.
+        CONVERSION_RATE_LIMIT_USER_PER_MINUTE: '2',
+        TRANSFORMATION_PENDING_MAX_BYTES_PER_USER: '10',
+      },
+    }));
+    await ensureBootstrapped(app);
+    await app.get(RbacPermissionSeeds).applyAll();
+    await resetRateLimits(app);
+  });
+  afterAll(async () => {
+    await app.close();
+  });
+
+  const probe = (
+    actor: Actor,
+    options: { mode?: string; save?: boolean } = {},
+  ) =>
+    post(app, '/test/transform', actor, [
+      { field: 'targetFormat', value: 'upper' },
+      ...(options.mode ? [{ field: 'mode', value: options.mode }] : []),
+      ...(options.save ? [{ field: 'save', value: 'true' }] : []),
+      { file: 'file', name: 'secret-input.probe', content: 'hello' },
+    ]);
+
+  it('a second conversion of the same user is 429 conversions_in_progress, others are served', async () => {
+    const [first, other] = await Promise.all([
+      actorWithRoles(app, ['user']),
+      actorWithRoles(app, ['user']),
+    ]);
+    const hang = probe(first, { mode: 'hang' });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    const refused = await probe(first);
+    expect(refused.statusCode).toBe(429);
+    expect(refused.json()).toMatchObject({ code: 'conversions_in_progress' });
+    expect(Number(refused.headers['retry-after'])).toBeGreaterThan(0);
+
+    const served = await probe(other);
+    expect(served.statusCode).toBe(200);
+
+    expect((await hang).statusCode).toBe(504);
+    // The hang's row only: the refusal wrote none, and gave back its rate-limit hit.
+    expect(await rowCount(app, first.id)).toBe(1);
+    const after = await probe(first);
+    expect(after.statusCode).toBe(200);
+
+    const line = logs
+      .lines()
+      .find(
+        (entry) =>
+          entry.event === 'transformation' && entry.result === 'user_busy',
+      );
+    expect(line).toMatchObject({ userId: first.id });
+  });
+
+  it('saves past the per-user pending quota are refused: the file is returned, X-Save-Status error', async () => {
+    const actor = await actorWithRoles(app, ['user']);
+    // 'HELLO' is 5 bytes: two fit in 10, the third doesn't (the worker is off in tests).
+    for (const status of ['pending', 'pending', 'error']) {
+      // A fresh rate-limit window each time: this test is about the quota.
+      await resetRateLimits(app);
+      const res = await probe(actor, { save: true });
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toBe('HELLO');
+      expect(res.headers['x-save-status']).toBe(status);
+    }
+    const [row] = await app
+      .get(DataSource)
+      .query<
+        { storage_status: string; stored_file_key: string | null }[]
+      >(`SELECT storage_status, stored_file_key FROM transformations WHERE user_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`, [actor.id]);
+    expect(row).toEqual({ storage_status: 'error', stored_file_key: null });
+    const line = logs
+      .lines()
+      .find(
+        (entry) =>
+          entry.event === 'transformation' && entry.saveError === 'quota',
+      );
+    expect(line).toMatchObject({ userId: actor.id, saveStatus: 'error' });
+
+    // Another user's quota is untouched.
+    const other = await actorWithRoles(app, ['user']);
+    const res = await probe(other, { save: true });
+    expect(res.headers['x-save-status']).toBe('pending');
+  });
+});

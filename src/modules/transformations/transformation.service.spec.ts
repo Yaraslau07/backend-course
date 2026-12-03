@@ -13,6 +13,8 @@ import type {
   ConverterRegistry,
 } from './converter-registry';
 import type { TempArea } from './temp-area';
+import type { SlotRefusal } from './conversion-slots';
+import type { PendingQuota } from './pending-quota';
 import type { TransformationPool } from './transformation-pool';
 import {
   type ConversionRequest,
@@ -67,9 +69,10 @@ function setup(
   const release = jest.fn();
   const pool = {
     run,
-    full: false,
-    admit: jest.fn((): (() => void) | null => release),
+    check: jest.fn((): SlotRefusal | null => null),
+    admit: jest.fn((): (() => void) | SlotRefusal => release),
   };
+  const quota = { allows: jest.fn().mockResolvedValue(true) };
   const limiter = { release: jest.fn().mockResolvedValue(undefined) };
   const registry = {
     find: jest.fn((type: string, source: string, target: string) =>
@@ -89,6 +92,7 @@ function setup(
       removePending,
     } as unknown as TempArea,
     limiter as unknown as RateLimiter,
+    quota as unknown as PendingQuota,
   );
   return {
     service,
@@ -100,6 +104,7 @@ function setup(
     pool,
     release,
     limiter,
+    quota,
   };
 }
 const codeOf = async (run: () => Promise<unknown>) => {
@@ -173,6 +178,35 @@ describe('TransformationService.convert() (spec 2.0 §1.3.2 steps 5–9)', () =>
       const result = await s.service.convert(request({ save: true }));
       expect(result.saveStatus).toBe('error');
       expect(insert(s)[1].slice(9)).toEqual(['error', null]);
+    });
+
+    it('asks the pending quota for the result size (D105)', async () => {
+      const s = setup();
+      await s.service.convert(request({ save: true }));
+      expect(s.quota.allows).toHaveBeenCalledWith(USER, 42);
+    });
+
+    it('over the pending quota: the file is returned, no copy kept, an error row (D105)', async () => {
+      const s = setup();
+      s.quota.allows.mockResolvedValue(false);
+      const result = await s.service.convert(request({ save: true }));
+      expect(result.saveStatus).toBe('error');
+      expect(s.keep).not.toHaveBeenCalled();
+      expect(insert(s)[1].slice(9)).toEqual(['error', null]);
+    });
+
+    it('a quota that cannot be read keeps no copy either', async () => {
+      const s = setup();
+      s.quota.allows.mockRejectedValue(new Error('db down'));
+      const result = await s.service.convert(request({ save: true }));
+      expect(result.saveStatus).toBe('error');
+      expect(s.keep).not.toHaveBeenCalled();
+    });
+
+    it('no save requested: the quota is not read', async () => {
+      const s = setup();
+      await s.service.convert(request());
+      expect(s.quota.allows).not.toHaveBeenCalled();
     });
 
     it('keeps nothing for a failed conversion', async () => {
@@ -311,7 +345,7 @@ describe('TransformationService.handle(): admission (issue #24, D102)', () => {
 
   it('a full pool refuses before the upload is read: 503 conversion_busy with Retry-After', async () => {
     const s = setup();
-    s.pool.full = true;
+    s.pool.check.mockReturnValue('busy');
     const error = await refusal(() =>
       s.service.handle(USER, httpRequest, reply, operation),
     );
@@ -325,7 +359,7 @@ describe('TransformationService.handle(): admission (issue #24, D102)', () => {
 
   it('no free slot after the upload: 503, no conversion, no history row, upload removed', async () => {
     const s = setup();
-    s.pool.admit.mockReturnValue(null);
+    s.pool.admit.mockReturnValue('busy');
     const error = await refusal(() =>
       s.service.handle(USER, httpRequest, reply, operation),
     );
@@ -337,9 +371,36 @@ describe('TransformationService.handle(): admission (issue #24, D102)', () => {
     refunded(s);
   });
 
+  it("the user's own conversions in progress: 429 conversions_in_progress before the upload, refunded (D104)", async () => {
+    const s = setup();
+    s.pool.check.mockReturnValue('user_busy');
+    const error = await refusal(() =>
+      s.service.handle(USER, httpRequest, reply, operation),
+    );
+    expect(error.code).toBe('conversions_in_progress');
+    expect(error.extras?.retryAfterSeconds).toBeGreaterThan(0);
+    expect(s.pool.check).toHaveBeenCalledWith(USER);
+    expect(read).not.toHaveBeenCalled();
+    refunded(s);
+  });
+
+  it("the user's share taken while uploading: 429, no conversion, no row, upload removed (D104)", async () => {
+    const s = setup();
+    s.pool.admit.mockReturnValue('user_busy');
+    const error = await refusal(() =>
+      s.service.handle(USER, httpRequest, reply, operation),
+    );
+    expect(error.code).toBe('conversions_in_progress');
+    expect(s.pool.admit).toHaveBeenCalledWith(USER);
+    expect(s.run).not.toHaveBeenCalled();
+    expect(s.query).not.toHaveBeenCalled();
+    expect(s.remove).toHaveBeenCalledWith('/tmp/area/in');
+    refunded(s);
+  });
+
   it('a failed refund still answers conversion_busy', async () => {
     const s = setup();
-    s.pool.full = true;
+    s.pool.check.mockReturnValue('busy');
     s.limiter.release.mockRejectedValue(new Error('db down'));
     const error = await refusal(() =>
       s.service.handle(USER, httpRequest, reply, operation),

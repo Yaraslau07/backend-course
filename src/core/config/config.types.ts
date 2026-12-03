@@ -73,6 +73,12 @@ export interface AppConfig {
   TRANSFORMATION_WORKER_THREADS: number;
   /** Conversions that may wait for a thread; past threads + this, a conversion is 503 (D102). */
   TRANSFORMATION_QUEUE_SIZE: number;
+  /** Conversions one user may run or queue at once on one instance (D104, default 1). */
+  CONVERSION_MAX_CONCURRENT_PER_USER: number;
+  /** Bytes of saved results one user may have waiting for their background write (D105). */
+  TRANSFORMATION_PENDING_MAX_BYTES_PER_USER: number;
+  /** Bytes of saved results everyone together may have waiting for their background write (D105). */
+  TRANSFORMATION_PENDING_MAX_BYTES: number;
   /** Conversions per user per minute, text and image together (D101, default 10). */
   CONVERSION_RATE_LIMIT_USER_PER_MINUTE: number;
   /** Conversions per IP per minute, text and image together (D101, default 30). */

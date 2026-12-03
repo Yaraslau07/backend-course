@@ -108,6 +108,10 @@ export const ERROR_CATALOGUE = {
     status: 429,
     message: 'Wait before asking for another email.',
   },
+  conversions_in_progress: {
+    status: 429,
+    message: 'Wait for your other conversions to finish.',
+  },
   too_many_requests: {
     status: 429,
     message: 'Too many requests. Try again later.',

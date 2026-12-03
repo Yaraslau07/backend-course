@@ -10,7 +10,9 @@ import { DataSource } from 'typeorm';
 import { AppException } from '@/core/errors/app.exception';
 import { RateLimiter } from '@/core/rate-limit/rate-limiter.service';
 
+import type { SlotRefusal } from './conversion-slots';
 import { ConverterRegistry } from './converter-registry';
+import { PendingQuota } from './pending-quota';
 import { TempArea } from './temp-area';
 import { TransformationPool } from './transformation-pool';
 import {
@@ -46,10 +48,15 @@ export interface ConversionResult {
   saveStatus: SaveStatus;
 }
 
-/** `Retry-After` for a full pool: a short conversion frees a slot in about this long (D102). */
+/**
+ * `Retry-After` for a full pool, or a user's own conversions in progress: a short conversion frees
+ * a slot in about this long (D102, D104).
+ */
 export const BUSY_RETRY_AFTER_SECONDS = 5;
 
 export type SaveStatus = 'not_requested' | 'pending' | 'error';
+/** Why `save=true` ended as `error`; logged, never stored or returned (D105). */
+type SaveError = 'quota' | 'quota_unavailable' | 'copy_failed';
 
 /** What an endpoint (specs 2.1, 2.2) supplies: its upload rules and how to read the request. */
 export interface ConversionOperation extends UploadRules {
@@ -78,13 +85,15 @@ export class TransformationService {
     private readonly pool: TransformationPool,
     private readonly temp: TempArea,
     private readonly limiter: RateLimiter,
+    private readonly quota: PendingQuota,
   ) {}
 
   /**
    * Steps 4–9 for one request; the input is removed whatever happens. A full pool turns the
    * request away twice over (D102): before the upload is read, and again just before the
-   * conversion, when a slot is taken for it. Uploads hold no slot, so a slow client can't block
-   * others; a refusal writes no history row, because no conversion started (D65), and gives back
+   * conversion, when a slot is taken for it; a user who already runs their share is turned away
+   * the same way (429, D104). Uploads hold no slot, so a slow client can't block others; a refusal
+   * writes no history row, because no conversion started (D65), and gives back
    * the conversion limits' hits the guard took, so a client that waits as told isn't then 429.
    * Every conversion endpoint declares those limits (D101).
    */
@@ -94,12 +103,14 @@ export class TransformationService {
     reply: FastifyReply,
     operation: ConversionOperation,
   ): Promise<StreamableFile> {
-    if (this.pool.full) throw await this.busy(userId, request, operation.type);
+    const early = this.pool.check(userId);
+    if (early) throw await this.refuse(early, userId, request, operation.type);
     const upload = await readUpload(request, this.temp, operation);
     try {
       const { source, target, params, save } = operation.resolve(upload);
-      const release = this.pool.admit();
-      if (!release) throw await this.busy(userId, request, operation.type);
+      const release = this.pool.admit(userId);
+      if (typeof release === 'string')
+        throw await this.refuse(release, userId, request, operation.type);
       try {
         const result = await this.convert({
           userId,
@@ -119,23 +130,27 @@ export class TransformationService {
     }
   }
 
-  private async busy(
+  private async refuse(
+    reason: SlotRefusal,
     userId: string,
     request: FastifyRequest,
     type: TransformationType,
   ): Promise<AppException> {
     this.logger.warn(
-      { event: 'transformation', userId, type, result: 'busy' },
-      'conversion turned away: the pool is full',
+      { event: 'transformation', userId, type, result: reason },
+      reason === 'busy'
+        ? 'conversion turned away: the pool is full'
+        : 'conversion turned away: the user has conversions in progress',
     );
     // Best effort: if the refund fails, the hit simply leaves its window on schedule.
     await Promise.all([
       this.limiter.release('conversion_user', [userId]),
       this.limiter.release('conversion_ip', [request.ip]),
     ]).catch(() => undefined);
-    return new AppException('conversion_busy', {
-      retryAfterSeconds: BUSY_RETRY_AFTER_SECONDS,
-    });
+    return new AppException(
+      reason === 'busy' ? 'conversion_busy' : 'conversions_in_progress',
+      { retryAfterSeconds: BUSY_RETRY_AFTER_SECONDS },
+    );
   }
 
   /**
@@ -169,11 +184,21 @@ export class TransformationService {
     }
     const durationMs = Math.round(performance.now() - started);
     // Spec 2.4 §1.3.1 step 2: a copy of a successful result, before the response is built. If it
-    // can't be made the file is still returned and the history says `error`.
+    // can't be made, or doesn't fit the pending quota (D105), the file is still returned and the
+    // history says `error`.
     let storedKey: string | null = null;
     let saveStatus: SaveStatus = 'not_requested';
+    let saveError: SaveError | undefined;
     if (request.save && result.ok) {
-      storedKey = await this.temp.keep(outputPath);
+      const size = result.size;
+      saveError = await this.quota.allows(userId, size).then(
+        (allowed) => (allowed ? undefined : 'quota'),
+        () => 'quota_unavailable' as const,
+      );
+      if (!saveError) {
+        storedKey = await this.temp.keep(outputPath);
+        if (!storedKey) saveError = 'copy_failed';
+      }
       saveStatus = storedKey ? 'pending' : 'error';
     }
     const outputSize = result.ok ? result.size : null;
@@ -233,6 +258,7 @@ export class TransformationService {
         transformationId,
         ...fields,
         saveStatus,
+        ...(saveError ? { saveError } : {}),
         result: result.ok ? 'success' : 'error',
       },
       'transformation finished',

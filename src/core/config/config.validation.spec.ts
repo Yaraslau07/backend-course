@@ -157,6 +157,11 @@ describe('validate()', () => {
     expect(config.CONVERSION_RATE_LIMIT_USER_PER_MINUTE).toBe(10);
     expect(config.CONVERSION_RATE_LIMIT_IP_PER_MINUTE).toBe(30);
     expect(config.TRANSFORMATION_QUEUE_SIZE).toBe(2);
+    expect(config.CONVERSION_MAX_CONCURRENT_PER_USER).toBe(1);
+    expect(config.TRANSFORMATION_PENDING_MAX_BYTES_PER_USER).toBe(
+      100 * 1024 * 1024,
+    );
+    expect(config.TRANSFORMATION_PENDING_MAX_BYTES).toBe(1024 * 1024 * 1024);
     expect(
       validate({ ...validEnv(), TRANSFORMATION_QUEUE_SIZE: '0' })
         .TRANSFORMATION_QUEUE_SIZE,
@@ -166,6 +171,9 @@ describe('validate()', () => {
       ['CONVERSION_RATE_LIMIT_IP_PER_MINUTE', '1.5'],
       ['TRANSFORMATION_QUEUE_SIZE', '-1'],
       ['TRANSFORMATION_QUEUE_SIZE', '100000'],
+      ['CONVERSION_MAX_CONCURRENT_PER_USER', '0'],
+      ['TRANSFORMATION_PENDING_MAX_BYTES_PER_USER', '0'],
+      ['TRANSFORMATION_PENDING_MAX_BYTES', 'lots'],
     ]) {
       expect(() => validate({ ...validEnv(), [name]: value })).toThrow(
         new RegExp(name),
