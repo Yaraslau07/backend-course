@@ -87,6 +87,7 @@ access cookie → current user is `active` → CSRF (cross-origin writes) → IP
 | 429 | `resend_cooldown` | a new email within 60 s of the last send (`retryAfterSeconds`) |
 | 409 | `file_not_ready` | download while `storageStatus=pending` |
 | 503 | `authorization_unavailable` | user DB, RBAC snapshot or route config unavailable |
+| 503 | `conversion_busy` | every conversion slot of this instance is taken; `Retry-After: 5` (D102) |
 
 Generic codes, used when nothing more specific applies:
 
@@ -152,7 +153,7 @@ email (cleartext), password, password hash, OTP, magic-link token, HMAC, JWT, `C
 
 No external broker: jobs are DB rows claimed with `UPDATE … RETURNING` (or `FOR UPDATE SKIP LOCKED`) under a lease. Every eraser and storage delete is idempotent, and `not_found` counts as success.
 
-Conversions (C15) are not jobs: they run in a worker-thread pool while the request waits, and a converter past its timeout has its thread terminated (D67).
+Conversions (C15) are not jobs: they run in a worker-thread pool while the request waits, and a converter past its timeout has its thread terminated (D67). At most threads + `TRANSFORMATION_QUEUE_SIZE` run or wait per instance; past that a conversion is `503 conversion_busy` before it starts (D102). Conversions are limited per user and per IP, text and image together (`conversion_user`, `conversion_ip`, D101).
 
 Deletion (C14) claims one `queued` or lease-expired `running` job at a time, sets a lease and counts the start, runs every registered eraser, and fences each later write by the claimed `attempts` (D60). Every module that stores user data is listed in `USER_DATA_OWNERS` and registers an eraser, or readiness fails (D61).
 

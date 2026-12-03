@@ -31,7 +31,9 @@ A running list of what's still outstanding. Check it before assuming something i
 ## Transformations (C15)
 - **Endpoints:** text (C16), image (C17), history (C18), saving and downloads (C19) are live.
 - A worker thread has no `resourceLimits`: a library that allocates far more than its input is bounded by its timeout and the output limit, not by a memory cap. Native allocations (sharp, resvg) aren't covered by V8 limits anyway; C17 sets the libraries' own pixel limits.
-- The timeout includes time queued behind other conversions (D67). With `TRANSFORMATION_WORKER_THREADS=2`, more than two slow conversions at once can 504 sooner than their own work would.
+- The timeout includes time queued behind other conversions (D67). At most `TRANSFORMATION_QUEUE_SIZE` conversions wait (D102), so with the defaults a waiting conversion can 504 sooner than its own work would only behind two slow ones.
+- **Rate limits and slots (issue #24, D101, D102):** limits are per user and per IP across all instances (Postgres counters), slots per instance. A user within their limit can still take every slot of an instance for up to a timeout each; there is no per-user concurrency cap.
+- **No disk quota for saved results:** the rate limit bounds how fast a user can create `pending` copies and stored files (each up to the direction's output limit), not how much they keep. Retention (D79) is the only bound on the total.
 - The result's name is removed as soon as it is opened (POSIX semantics, D68). A Windows host would need a different cleanup.
 - A database without a `user` role (a fresh deployment, or an un-bootstrapped dev database) reports `transformations: down`, so `/health/ready` is 503 until RBAC is bootstrapped; the seed waits for that start (D66). Liveness and the Docker `HEALTHCHECK` are unaffected.
 
@@ -59,7 +61,7 @@ A running list of what's still outstanding. Check it before assuming something i
 - A whole result is read into memory for each write (`ObjectStorage.write` takes a Buffer): up to the direction's output limit, one at a time per worker pass.
 - Local storage writes through a `<key>.part-<random>` name and links it into place, so a crash can leave only a stray temporary name (never listed, never an object). Nothing sweeps those names (D81).
 - When a stored file expires before its row, the row goes back to `not_requested` (the enum has no "expired"); with the defaults rows are deleted first (D79).
-- Downloads have no rate limit (spec 2.4 names none).
+- Downloads have no rate limit (spec 2.4 names none). Conversions have one since issue #24 (D101).
 - History retention is off when `STORAGE_WORKERS_ENABLED=false` (the flag exists for isolated smoke tests, D53); leave it on in any real deployment.
 - The eraser walks all of a user's rows in one run, so a user with thousands of saved results can outlast `DELETION_WORKER_LEASE_SECONDS` (D64); a second run is fenced and retries.
 - An `error` row keeps its key so cleanup can still try the object; if storage stays down, the object outlives its row's retention attempt until the next sweep succeeds.

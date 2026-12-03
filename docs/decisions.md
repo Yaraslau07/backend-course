@@ -780,3 +780,21 @@ From the second `/code-review` of PR #30 (all six findings):
 - **A block ends every open challenge,** reset and deletion included, as `user_inactive`, so none survives an unblock (the known-gaps entry that said a reset link "can't be used anyway" held only while the block lasted).
 - **Forgot work runs after the answer, so shutdown waits for it.** `PasswordResetService.beforeApplicationShutdown()` awaits the pending work, which Nest runs before any module closes the database, so a deploy doesn't drop a mail already promised.
 - **A database failure in forgot is no longer logged as a lost mail:** it is `password_forgot` / `failed` with the database category (an error), apart from `password_reset_mail` / `unavailable`. The admin reset reports `emailSent: false` only for a mail failure; any other error surfaces.
+
+## D101: Issue #24 rate limits conversions (2026-12-03)
+
+Issue #24: `RATE_LIMIT_POLICIES` covered login, registration, profiles, lists, history and deletion status, but not the two conversion routes. A few signed-in users could each send 10 MiB files as fast as they liked, keep the two worker threads busy, fill the queue (so every user's conversions ran out of time with 504) and fill the temp area with results and pending copies. Specs 2.0–2.2 name no limit and no `429` for conversions, so this is an addition to the contract, made in agreement with the mentor like D82, D89 and D96; `docs/specs/` stays verbatim.
+
+- **Two policies, from config:** `conversion_user` (10 per user per minute, `CONVERSION_RATE_LIMIT_USER_PER_MINUTE`) and `conversion_ip` (30 per IP per minute, `CONVERSION_RATE_LIMIT_IP_PER_MINUTE`), the numbers the issue proposed. Over either is `429 too_many_requests` with `Retry-After`. They are configurable because the e2e suites convert dozens of files with one user, and so that a deployment can size them to its pool.
+- **One budget for text and image.** Both `POST /api/convert` and `POST /api/images/convert` declare the same two policies, so they share their counters: they share one worker pool, and splitting the budget would double what one user can queue. The `GET …/formats` lists stay unlimited (no file, no worker).
+- **Every request counts**, not only successful conversions: receiving and refusing a 10 MiB upload costs about as much as converting it. Requests refused by the limit itself are not counted (D29).
+- **Where:** in the authorization chain, like every route limit: session → CSRF → user limit → IP limit → RBAC (D48, D50). So a `429` comes before the body is read and writes no history row (D65), and a user without the permission who is also over the limit gets `429` rather than `403`, as on every other limited route.
+
+## D102: A full conversion pool turns work away before it starts (2026-12-03, amends D67)
+
+D67 let piscina queue up to threads² tasks (`maxQueue: 'auto'`) and mapped a full queue to `converter_failed`. That refusal came only after the whole upload was on disk, wrote an `error` history row, and queued tasks spent their own 30 s timeout waiting.
+
+- **Slots per instance:** at most `TRANSFORMATION_WORKER_THREADS + TRANSFORMATION_QUEUE_SIZE` conversions run or wait at once (default 2 + 2, the same total as before). `TransformationPool` counts them (`ConversionSlots`), and piscina's `maxQueue` is set to the same queue size as a backstop it never reaches.
+- **Checked twice in `TransformationService.handle()`:** before the upload is read (a full pool doesn't even receive the file), and again right after it, when a slot is taken for the conversion. The slot is given back once the result is opened, whatever happens. **An upload doesn't hold a slot:** if it did, a few clients sending slowly could keep every slot and block everyone else.
+- **The answer is `503 conversion_busy` with `Retry-After: 5`**, a new code. `503`, not `429`: the client didn't do anything wrong; the instance is out of capacity, whoever is asking. It writes no history row (no conversion started, D65) and logs one `transformation` event with `result: busy`, the user id and the type.
+- The timeout still includes queue time (D67), but at most `TRANSFORMATION_QUEUE_SIZE` conversions can be waiting.

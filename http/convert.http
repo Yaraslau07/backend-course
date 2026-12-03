@@ -66,3 +66,10 @@ Content-Type: text/csv
 a
 1
 --b--
+
+### Issue #24 (D101): conversions are limited to 10 per user and 30 per IP per minute, text and image
+### together. Send the CSV → JSON request above 11 times within a minute: the 11th is
+### 429 too_many_requests with Retry-After. The formats lists are not limited.
+### A full pool (every one of threads + TRANSFORMATION_QUEUE_SIZE slots taken) answers
+### 503 conversion_busy with Retry-After: 5, before the upload is read (D102).
+GET {{baseUrl}}/api/convert/formats
