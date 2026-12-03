@@ -71,5 +71,7 @@ a
 ### together. Send the CSV → JSON request above 11 times within a minute: the 11th is
 ### 429 too_many_requests with Retry-After. The formats lists are not limited.
 ### A full pool (every one of threads + TRANSFORMATION_QUEUE_SIZE slots taken) answers
-### 503 conversion_busy with Retry-After: 5, before the upload is read (D102).
+### 503 conversion_busy with Retry-After: 5, before the upload is read (D102). A second conversion
+### of yours while one runs is 429 conversions_in_progress (D104). save=true past 100 MiB of your
+### copies still waiting for storage returns the file with X-Save-Status: error (D105).
 GET {{baseUrl}}/api/convert/formats

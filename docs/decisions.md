@@ -806,3 +806,19 @@ D67 let piscina queue up to threads² tasks (`maxQueue: 'auto'`) and mapped a fu
 - **D102 claimed the default capacity was unchanged.** It is smaller than piscina's `auto` queue (threads²); D102 now says so and why.
 - **D102 called piscina's `maxQueue` a backstop that maps to `conversion_busy`.** It doesn't: a refusal by piscina itself is still D67's `converter_failed`. The comment and D102 now say that, rather than the code pretending otherwise.
 - **A unit test depended on `/tmp/area/out` not existing** on the machine; it now uses a fresh random path.
+
+## D104: One user gets at most one conversion slot at a time (2026-12-03, amends D102)
+
+After D101–D103, one user within their 10 a minute could still start about eight 30 s conversions a minute: enough to keep every slot of an instance (2 threads + 2 queued) taken, so everyone else got `503 conversion_busy`. The issue said "a few users can saturate CPU"; with a pool this small, one could.
+- **A per-user share:** `ConversionSlots` also counts slots per user, at most `CONVERSION_MAX_CONCURRENT_PER_USER` (default 1) per instance. Filling an instance now takes as many users as it has slots. A user who wants several results sends them one after another; nothing in the specs asks for parallel conversions by one user.
+- **Checked where the pool is checked (D102):** before the upload is read and when the slot is taken. The user's own limit is reported first.
+- **The answer is `429 conversions_in_progress` with `Retry-After: 5`**, a new code: unlike a full pool, it is the caller's own doing, so `429` rather than `503`. Like a busy refusal it writes no history row, logs `transformation` / `user_busy` with the user id and type, and gives back the conversion limits' hits (D103).
+- The count lives in one process, like the slots. With several instances a user gets one slot on each.
+
+## D105: Saved copies waiting for storage have a quota (2026-12-03)
+
+`save=true` keeps a copy of the result (up to the direction's output limit, 50 MiB) in the temp area's `pending/` until the worker writes it (spec 2.4, D79). If storage is down that is up to a day (D81). The rate limit only slowed how fast copies piled up, about 500 MiB a minute per user.
+- **Two limits, read from the `pending` history rows** (`PendingQuota`): `TRANSFORMATION_PENDING_MAX_BYTES_PER_USER` (100 MiB, two of the largest results) and `TRANSFORMATION_PENDING_MAX_BYTES` (1 GiB, everyone together). One query sums `output_size` over `storage_status = 'pending'`, served by `idx_transformations_storage_status_until`, so no migration. The rows are the queue (D79), so they are the true measure, also for instances that share `TRANSFORMATION_TEMP_DIR`.
+- **Over a limit, the conversion still succeeds.** The file is returned and the save ends as `X-Save-Status: error` with no key, the answer spec 2.4 already gives when no copy can be made. No new code, no new status. A quota that can't be read (the database) does the same. The `transformation` log line says why: `saveError` is `quota`, `quota_unavailable` or `copy_failed`; it is not stored.
+- **Not exact under concurrency:** two of one user's conversions finishing at once can both pass the check. The overshoot is bounded by the user's share (D104) times the largest result.
+- The limits count copies waiting for storage, not stored files: those live in object storage and leave with retention (D79).

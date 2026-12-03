@@ -32,8 +32,8 @@ A running list of what's still outstanding. Check it before assuming something i
 - **Endpoints:** text (C16), image (C17), history (C18), saving and downloads (C19) are live.
 - A worker thread has no `resourceLimits`: a library that allocates far more than its input is bounded by its timeout and the output limit, not by a memory cap. Native allocations (sharp, resvg) aren't covered by V8 limits anyway; C17 sets the libraries' own pixel limits.
 - The timeout includes time queued behind other conversions (D67). At most `TRANSFORMATION_QUEUE_SIZE` conversions wait (D102), so with the defaults a waiting conversion can 504 sooner than its own work would only behind two slow ones.
-- **Rate limits and slots (issue #24, D101, D102):** limits are per user and per IP across all instances (Postgres counters), slots per instance. A user within their limit can still take every slot of an instance for up to a timeout each; there is no per-user concurrency cap.
-- **No disk quota for saved results:** the rate limit bounds how fast a user can create `pending` copies and stored files (each up to the direction's output limit), not how much they keep. Retention (D79) is the only bound on the total.
+- **Rate limits and slots (issue #24, D101–D104):** limits are per user and per IP across all instances (Postgres counters); slots and a user's share of them are per instance, so with several instances a user gets one slot on each. Users can still fill an instance together (as many as it has slots); they then get `503 conversion_busy`.
+- **Pending quota (D105):** counts copies waiting for storage, not stored files, and can overshoot by the user's share times the largest result when conversions finish at once. Stored files are bounded only by retention (D79).
 - The result's name is removed as soon as it is opened (POSIX semantics, D68). A Windows host would need a different cleanup.
 - A database without a `user` role (a fresh deployment, or an un-bootstrapped dev database) reports `transformations: down`, so `/health/ready` is 503 until RBAC is bootstrapped; the seed waits for that start (D66). Liveness and the Docker `HEALTHCHECK` are unaffected.
 
