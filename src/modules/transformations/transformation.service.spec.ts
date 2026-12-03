@@ -1,7 +1,12 @@
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { Logger } from '@nestjs/common';
 import type { DataSource } from 'typeorm';
 
 import { AppException } from '@/core/errors/app.exception';
+import type { RateLimiter } from '@/core/rate-limit/rate-limiter.service';
 
 import type {
   ConverterDefinition,
@@ -50,6 +55,7 @@ function setup(
     extension: 'json',
     size: 42,
   },
+  outputPath = '/tmp/area/out',
 ) {
   const query = jest.fn().mockResolvedValue([{ id: ID }]);
   const run = jest.fn(() =>
@@ -64,6 +70,7 @@ function setup(
     full: false,
     admit: jest.fn((): (() => void) | null => release),
   };
+  const limiter = { release: jest.fn().mockResolvedValue(undefined) };
   const registry = {
     find: jest.fn((type: string, source: string, target: string) =>
       type === 'file' && source === 'csv' && target === 'json'
@@ -76,13 +83,24 @@ function setup(
     registry as unknown as ConverterRegistry,
     pool as unknown as TransformationPool,
     {
-      path: () => '/tmp/area/out',
+      path: () => outputPath,
       remove,
       keep,
       removePending,
     } as unknown as TempArea,
+    limiter as unknown as RateLimiter,
   );
-  return { service, query, run, remove, keep, removePending, pool, release };
+  return {
+    service,
+    query,
+    run,
+    remove,
+    keep,
+    removePending,
+    pool,
+    release,
+    limiter,
+  };
 }
 const codeOf = async (run: () => Promise<unknown>) => {
   try {
@@ -266,7 +284,12 @@ describe('TransformationService.handle(): admission (issue #24, D102)', () => {
     resolve: jest.fn(() => ({ source: 'csv', target: 'json', params: {} })),
   };
   const reply = {} as never;
-  const httpRequest = {} as never;
+  const httpRequest = { ip: '203.0.113.7' } as never;
+  const refunded = (s: ReturnType<typeof setup>) =>
+    expect(s.limiter.release.mock.calls).toEqual([
+      ['conversion_user', [USER]],
+      ['conversion_ip', ['203.0.113.7']],
+    ]);
   const read = readUpload as jest.MockedFunction<typeof readUpload>;
   const refusal = async (run: () => Promise<unknown>) => {
     try {
@@ -297,6 +320,7 @@ describe('TransformationService.handle(): admission (issue #24, D102)', () => {
     expect(read).not.toHaveBeenCalled();
     expect(s.pool.admit).not.toHaveBeenCalled();
     expect(s.query).not.toHaveBeenCalled();
+    refunded(s);
   });
 
   it('no free slot after the upload: 503, no conversion, no history row, upload removed', async () => {
@@ -310,6 +334,17 @@ describe('TransformationService.handle(): admission (issue #24, D102)', () => {
     expect(s.run).not.toHaveBeenCalled();
     expect(s.query).not.toHaveBeenCalled();
     expect(s.remove).toHaveBeenCalledWith('/tmp/area/in');
+    refunded(s);
+  });
+
+  it('a failed refund still answers conversion_busy', async () => {
+    const s = setup();
+    s.pool.full = true;
+    s.limiter.release.mockRejectedValue(new Error('db down'));
+    const error = await refusal(() =>
+      s.service.handle(USER, httpRequest, reply, operation),
+    );
+    expect(error.code).toBe('conversion_busy');
   });
 
   it('a refused request (bad parameters) never takes a slot', async () => {
@@ -332,11 +367,12 @@ describe('TransformationService.handle(): admission (issue #24, D102)', () => {
     expect(error.code).toBe('invalid_file');
     expect(s.pool.admit).toHaveBeenCalledTimes(1);
     expect(s.release).toHaveBeenCalledTimes(1);
+    expect(s.limiter.release).not.toHaveBeenCalled();
   });
 
   it('the slot is given back once the result is ready, even if it cannot be opened', async () => {
-    // '/tmp/area/out' doesn't exist, so the response step answers 503 after a successful conversion.
-    const s = setup();
+    // The output path doesn't exist, so the response step answers 503 after a successful conversion.
+    const s = setup(undefined, join(tmpdir(), randomUUID(), 'out'));
     const error = await refusal(() =>
       s.service.handle(USER, httpRequest, reply, operation),
     );

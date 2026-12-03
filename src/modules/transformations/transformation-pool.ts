@@ -14,7 +14,7 @@ import type { TransformResult, TransformTask } from './worker/transform.worker';
  * is aborted, and piscina terminates that thread: a stuck codec is stopped, not abandoned.
  * The timeout covers queueing too, so a saturated pool answers 504 instead of piling up.
  * At most threads + `TRANSFORMATION_QUEUE_SIZE` conversions run or wait at once; past that a
- * conversion is turned away before it starts (D102), so the queue never reaches piscina's limit.
+ * conversion is turned away before it starts (D102).
  */
 @Injectable()
 export class TransformationPool implements OnModuleDestroy {
@@ -33,7 +33,8 @@ export class TransformationPool implements OnModuleDestroy {
       maxThreads: threads,
       minThreads: 0,
       idleTimeout: 30_000,
-      // A backstop: the slots already keep the queue within this.
+      // The slots keep piscina's own queue within this. If piscina refused a task anyway, that
+      // would be the D67 path (`converter_failed`, 503 with a history row), not `conversion_busy`.
       maxQueue: queue,
       execArgv:
         extension === '.ts' ? ['-r', 'ts-node/register/transpile-only'] : [],

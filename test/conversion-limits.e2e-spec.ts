@@ -239,10 +239,13 @@ describe('a full pool turns conversions away before they start (D102)', () => {
         TRANSFORMATION_TEMP_DIR: temp,
         TRANSFORMATION_WORKER_THREADS: '1',
         TRANSFORMATION_QUEUE_SIZE: '0',
+        // One conversion per user: the busy refusal must give its hit back, or `served` is 429.
+        CONVERSION_RATE_LIMIT_USER_PER_MINUTE: '1',
       },
     }));
     await ensureBootstrapped(app);
     await app.get(RbacPermissionSeeds).applyAll();
+    await resetRateLimits(app);
   });
   afterAll(async () => {
     await app.close();
@@ -255,7 +258,7 @@ describe('a full pool turns conversions away before they start (D102)', () => {
       { file: 'file', name: 'secret-input.probe', content: 'hello' },
     ]);
 
-  it('503 conversion_busy with Retry-After and no history row while the only slot is taken; served again afterwards', async () => {
+  it('503 conversion_busy with Retry-After, no history row and no rate-limit hit while the only slot is taken; served afterwards', async () => {
     const [busy, waiting] = await Promise.all([
       actorWithRoles(app, ['user']),
       actorWithRoles(app, ['user']),

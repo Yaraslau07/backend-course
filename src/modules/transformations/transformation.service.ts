@@ -8,6 +8,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { DataSource } from 'typeorm';
 
 import { AppException } from '@/core/errors/app.exception';
+import { RateLimiter } from '@/core/rate-limit/rate-limiter.service';
 
 import { ConverterRegistry } from './converter-registry';
 import { TempArea } from './temp-area';
@@ -76,13 +77,16 @@ export class TransformationService {
     private readonly registry: ConverterRegistry,
     private readonly pool: TransformationPool,
     private readonly temp: TempArea,
+    private readonly limiter: RateLimiter,
   ) {}
 
   /**
    * Steps 4–9 for one request; the input is removed whatever happens. A full pool turns the
    * request away twice over (D102): before the upload is read, and again just before the
    * conversion, when a slot is taken for it. Uploads hold no slot, so a slow client can't block
-   * others; a refusal writes no history row, because no conversion started (D65).
+   * others; a refusal writes no history row, because no conversion started (D65), and gives back
+   * the conversion limits' hits the guard took, so a client that waits as told isn't then 429.
+   * Every conversion endpoint declares those limits (D101).
    */
   async handle(
     userId: string,
@@ -90,12 +94,12 @@ export class TransformationService {
     reply: FastifyReply,
     operation: ConversionOperation,
   ): Promise<StreamableFile> {
-    if (this.pool.full) throw this.busy(userId, operation.type);
+    if (this.pool.full) throw await this.busy(userId, request, operation.type);
     const upload = await readUpload(request, this.temp, operation);
     try {
       const { source, target, params, save } = operation.resolve(upload);
       const release = this.pool.admit();
-      if (!release) throw this.busy(userId, operation.type);
+      if (!release) throw await this.busy(userId, request, operation.type);
       try {
         const result = await this.convert({
           userId,
@@ -115,11 +119,20 @@ export class TransformationService {
     }
   }
 
-  private busy(userId: string, type: TransformationType): AppException {
+  private async busy(
+    userId: string,
+    request: FastifyRequest,
+    type: TransformationType,
+  ): Promise<AppException> {
     this.logger.warn(
       { event: 'transformation', userId, type, result: 'busy' },
       'conversion turned away: the pool is full',
     );
+    // Best effort: if the refund fails, the hit simply leaves its window on schedule.
+    await Promise.all([
+      this.limiter.release('conversion_user', [userId]),
+      this.limiter.release('conversion_ip', [request.ip]),
+    ]).catch(() => undefined);
     return new AppException('conversion_busy', {
       retryAfterSeconds: BUSY_RETRY_AFTER_SECONDS,
     });
