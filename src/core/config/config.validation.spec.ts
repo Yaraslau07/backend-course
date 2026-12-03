@@ -152,6 +152,27 @@ describe('validate()', () => {
     });
   });
 
+  it('defaults the conversion limits and queue (issue #24, D101, D102) and bounds them', () => {
+    const config = validate(validEnv());
+    expect(config.CONVERSION_RATE_LIMIT_USER_PER_MINUTE).toBe(10);
+    expect(config.CONVERSION_RATE_LIMIT_IP_PER_MINUTE).toBe(30);
+    expect(config.TRANSFORMATION_QUEUE_SIZE).toBe(2);
+    expect(
+      validate({ ...validEnv(), TRANSFORMATION_QUEUE_SIZE: '0' })
+        .TRANSFORMATION_QUEUE_SIZE,
+    ).toBe(0);
+    for (const [name, value] of [
+      ['CONVERSION_RATE_LIMIT_USER_PER_MINUTE', '0'],
+      ['CONVERSION_RATE_LIMIT_IP_PER_MINUTE', '1.5'],
+      ['TRANSFORMATION_QUEUE_SIZE', '-1'],
+      ['TRANSFORMATION_QUEUE_SIZE', '100000'],
+    ]) {
+      expect(() => validate({ ...validEnv(), [name]: value })).toThrow(
+        new RegExp(name),
+      );
+    }
+  });
+
   it('treats an empty bootstrap admin id as absent and rejects a non-uuid', () => {
     expect(
       validate({ ...validEnv(), RBAC_BOOTSTRAP_ADMIN_USER_ID: '' })

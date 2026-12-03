@@ -13,7 +13,13 @@ import {
   type ConversionRequest,
   TransformationService,
 } from './transformation.service';
+import { readUpload } from './upload-intake';
 import type { TransformResult } from './worker/transform.worker';
+
+jest.mock('./upload-intake', () => ({
+  ...jest.requireActual<object>('./upload-intake'),
+  readUpload: jest.fn(),
+}));
 
 const USER = '11111111-1111-4111-8111-111111111111';
 const ID = '22222222-2222-4222-8222-222222222222';
@@ -52,6 +58,12 @@ function setup(
   const remove = jest.fn().mockResolvedValue(undefined);
   const keep = jest.fn().mockResolvedValue(KEY);
   const removePending = jest.fn().mockResolvedValue(undefined);
+  const release = jest.fn();
+  const pool = {
+    run,
+    full: false,
+    admit: jest.fn((): (() => void) | null => release),
+  };
   const registry = {
     find: jest.fn((type: string, source: string, target: string) =>
       type === 'file' && source === 'csv' && target === 'json'
@@ -62,7 +74,7 @@ function setup(
   const service = new TransformationService(
     { query } as unknown as DataSource,
     registry as unknown as ConverterRegistry,
-    { run } as unknown as TransformationPool,
+    pool as unknown as TransformationPool,
     {
       path: () => '/tmp/area/out',
       remove,
@@ -70,7 +82,7 @@ function setup(
       removePending,
     } as unknown as TempArea,
   );
-  return { service, query, run, remove, keep, removePending };
+  return { service, query, run, remove, keep, removePending, pool, release };
 }
 const codeOf = async (run: () => Promise<unknown>) => {
   try {
@@ -233,5 +245,103 @@ describe('TransformationService.convert() (spec 2.0 §1.3.2 steps 5–9)', () =>
       'service_unavailable',
     );
     expect(s.remove).toHaveBeenCalledWith('/tmp/area/out');
+  });
+});
+
+describe('TransformationService.handle(): admission (issue #24, D102)', () => {
+  const upload = {
+    file: {
+      path: '/tmp/area/in',
+      size: 10,
+      extension: 'csv',
+      mime: 'text/csv',
+    },
+    fields: { targetFormat: 'json' },
+  };
+  const operation = {
+    type: 'file' as const,
+    fields: ['targetFormat'],
+    maxFileBytes: 100,
+    limitFor: () => 100,
+    resolve: jest.fn(() => ({ source: 'csv', target: 'json', params: {} })),
+  };
+  const reply = {} as never;
+  const httpRequest = {} as never;
+  const read = readUpload as jest.MockedFunction<typeof readUpload>;
+  const refusal = async (run: () => Promise<unknown>) => {
+    try {
+      await run();
+    } catch (error) {
+      if (error instanceof AppException) return error;
+    }
+    throw new Error('expected an AppException');
+  };
+
+  beforeEach(() => {
+    read.mockReset().mockResolvedValue(upload);
+    operation.resolve.mockClear();
+    jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    jest.spyOn(Logger.prototype, 'error').mockImplementation();
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('a full pool refuses before the upload is read: 503 conversion_busy with Retry-After', async () => {
+    const s = setup();
+    s.pool.full = true;
+    const error = await refusal(() =>
+      s.service.handle(USER, httpRequest, reply, operation),
+    );
+    expect(error.code).toBe('conversion_busy');
+    expect(error.extras?.retryAfterSeconds).toBeGreaterThan(0);
+    expect(read).not.toHaveBeenCalled();
+    expect(s.pool.admit).not.toHaveBeenCalled();
+    expect(s.query).not.toHaveBeenCalled();
+  });
+
+  it('no free slot after the upload: 503, no conversion, no history row, upload removed', async () => {
+    const s = setup();
+    s.pool.admit.mockReturnValue(null);
+    const error = await refusal(() =>
+      s.service.handle(USER, httpRequest, reply, operation),
+    );
+    expect(error.code).toBe('conversion_busy');
+    expect(error.extras?.retryAfterSeconds).toBeGreaterThan(0);
+    expect(s.run).not.toHaveBeenCalled();
+    expect(s.query).not.toHaveBeenCalled();
+    expect(s.remove).toHaveBeenCalledWith('/tmp/area/in');
+  });
+
+  it('a refused request (bad parameters) never takes a slot', async () => {
+    const s = setup();
+    operation.resolve.mockImplementationOnce(() => {
+      throw new AppException('bad_request');
+    });
+    const error = await refusal(() =>
+      s.service.handle(USER, httpRequest, reply, operation),
+    );
+    expect(error.code).toBe('bad_request');
+    expect(s.pool.admit).not.toHaveBeenCalled();
+  });
+
+  it('the slot is given back when the conversion fails', async () => {
+    const s = setup({ ok: false, code: 'invalid_input' });
+    const error = await refusal(() =>
+      s.service.handle(USER, httpRequest, reply, operation),
+    );
+    expect(error.code).toBe('invalid_file');
+    expect(s.pool.admit).toHaveBeenCalledTimes(1);
+    expect(s.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('the slot is given back once the result is ready, even if it cannot be opened', async () => {
+    // '/tmp/area/out' doesn't exist, so the response step answers 503 after a successful conversion.
+    const s = setup();
+    const error = await refusal(() =>
+      s.service.handle(USER, httpRequest, reply, operation),
+    );
+    expect(error.code).toBe('service_unavailable');
+    expect(s.run).toHaveBeenCalledTimes(1);
+    expect(s.release).toHaveBeenCalledTimes(1);
   });
 });

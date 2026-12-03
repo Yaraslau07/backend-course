@@ -5,6 +5,7 @@ import { Piscina } from 'piscina';
 
 import { ConfigService } from '@/core/config/config.service';
 
+import type { ReleaseSlot } from './conversion-slots';
 import type { TransformResult, TransformTask } from './worker/transform.worker';
 
 /**
@@ -30,6 +31,16 @@ export class TransformationPool implements OnModuleDestroy {
       execArgv:
         extension === '.ts' ? ['-r', 'ts-node/register/transpile-only'] : [],
     });
+  }
+
+  /** Whether every conversion slot is taken: checked before an upload is read (D102). */
+  get full(): boolean {
+    throw new Error('not implemented');
+  }
+
+  /** A conversion slot, or null when the pool and its queue are full (D102). */
+  admit(): ReleaseSlot | null {
+    throw new Error('not implemented');
   }
 
   async run(task: TransformTask, timeoutMs: number): Promise<TransformResult> {

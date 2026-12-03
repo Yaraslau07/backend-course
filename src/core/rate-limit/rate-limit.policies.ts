@@ -145,6 +145,22 @@ export const RATE_LIMIT_POLICIES = {
     windowSeconds: 60,
     spec: '2.3 §1.6: history reads, 60 per user per minute',
   },
+  conversion_user: {
+    by: 'user',
+    limit: () => {
+      throw new Error('not implemented');
+    },
+    windowSeconds: 60,
+    spec: 'D101 conversions (text and image together): per user per minute, from config',
+  },
+  conversion_ip: {
+    by: 'ip',
+    limit: () => {
+      throw new Error('not implemented');
+    },
+    windowSeconds: 60,
+    spec: 'D101 conversions (text and image together): per IP per minute, from config',
+  },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

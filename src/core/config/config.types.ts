@@ -71,6 +71,12 @@ export interface AppConfig {
   TRANSFORMATION_TEMP_DIR: string;
   /** Worker threads for converters (spec 2.0 §1.6). */
   TRANSFORMATION_WORKER_THREADS: number;
+  /** Conversions that may wait for a thread; past threads + this, a conversion is 503 (D102). */
+  TRANSFORMATION_QUEUE_SIZE: number;
+  /** Conversions per user per minute, text and image together (D101, default 10). */
+  CONVERSION_RATE_LIMIT_USER_PER_MINUTE: number;
+  /** Conversions per IP per minute, text and image together (D101, default 30). */
+  CONVERSION_RATE_LIMIT_IP_PER_MINUTE: number;
   /** Spec 2.3 §1.1: history rows older than this are deleted (default 90 days). */
   TRANSFORMATION_HISTORY_RETENTION_DAYS: number;
   /** Spec 2.4 §1.1: a saved result is kept this long once it is stored (default 90 days). */
