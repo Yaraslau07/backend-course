@@ -108,6 +108,10 @@ export const ERROR_CATALOGUE = {
     status: 429,
     message: 'Wait before asking for another email.',
   },
+  conversions_in_progress: {
+    status: 429,
+    message: 'Wait for your other conversions to finish.',
+  },
   too_many_requests: {
     status: 429,
     message: 'Too many requests. Try again later.',
@@ -118,6 +122,10 @@ export const ERROR_CATALOGUE = {
   service_unavailable: {
     status: 503,
     message: 'A required service is unavailable. Try again later.',
+  },
+  conversion_busy: {
+    status: 503,
+    message: 'The server is busy with other conversions. Try again shortly.',
   },
   authorization_unavailable: {
     status: 503,

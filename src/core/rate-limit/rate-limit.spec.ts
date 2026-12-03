@@ -14,13 +14,16 @@ import { rateLimitKey } from './rate-limit.key';
 
 const SECRET = Buffer.alloc(32, 9).toString('base64url');
 
-/** A config accessor that knows only the registration limit. */
+/** A config accessor that knows only the configurable limits, at their defaults unless given. */
 const getter =
-  (perHour: number): ConfigGetter =>
+  (perHour: number, overrides: Partial<AppConfig> = {}): ConfigGetter =>
   <K extends keyof AppConfig>(key: K) =>
-    ({ REGISTRATION_RATE_LIMIT_PER_HOUR: perHour })[
-      key as 'REGISTRATION_RATE_LIMIT_PER_HOUR'
-    ] as AppConfig[K];
+    ({
+      REGISTRATION_RATE_LIMIT_PER_HOUR: perHour,
+      CONVERSION_RATE_LIMIT_USER_PER_MINUTE: 10,
+      CONVERSION_RATE_LIMIT_IP_PER_MINUTE: 30,
+      ...overrides,
+    })[key as string] as AppConfig[K];
 
 describe('RATE_LIMIT_POLICIES', () => {
   it('matches the numbers in the specs', () => {
@@ -53,6 +56,8 @@ describe('RATE_LIMIT_POLICIES', () => {
       users_list_user: [60, 60, 'user'],
       users_list_ip: [120, 60, 'ip'],
       history_user: [60, 60, 'user'],
+      conversion_user: [10, 60, 'user'],
+      conversion_ip: [30, 60, 'ip'],
     });
   });
 
@@ -64,6 +69,17 @@ describe('RATE_LIMIT_POLICIES', () => {
 
   it('takes the registration limit from REGISTRATION_RATE_LIMIT_PER_HOUR', () => {
     expect(policyLimit(RATE_LIMIT_POLICIES.registration_ip, getter(3))).toBe(3);
+  });
+});
+
+describe('conversion limits (issue #24, D101)', () => {
+  it('take their numbers from config', () => {
+    const get = getter(10, {
+      CONVERSION_RATE_LIMIT_USER_PER_MINUTE: 4,
+      CONVERSION_RATE_LIMIT_IP_PER_MINUTE: 7,
+    });
+    expect(policyLimit(RATE_LIMIT_POLICIES.conversion_user, get)).toBe(4);
+    expect(policyLimit(RATE_LIMIT_POLICIES.conversion_ip, get)).toBe(7);
   });
 });
 

@@ -5,6 +5,7 @@ import { RbacModule } from '@/modules/rbac/rbac.module';
 import { StorageModule } from '@/modules/storage/storage.module';
 
 import { ConverterRegistry } from './converter-registry';
+import { PendingQuota } from './pending-quota';
 import { TempArea } from './temp-area';
 import { TransformationPool } from './transformation-pool';
 import { TransformationService } from './transformation.service';
@@ -20,6 +21,7 @@ import { TransformationsSetup } from './transformations.setup';
   imports: [RbacModule, ErasureModule, StorageModule],
   providers: [
     ConverterRegistry,
+    PendingQuota,
     TempArea,
     TransformationPool,
     TransformationService,

@@ -780,3 +780,55 @@ From the second `/code-review` of PR #30 (all six findings):
 - **A block ends every open challenge,** reset and deletion included, as `user_inactive`, so none survives an unblock (the known-gaps entry that said a reset link "can't be used anyway" held only while the block lasted).
 - **Forgot work runs after the answer, so shutdown waits for it.** `PasswordResetService.beforeApplicationShutdown()` awaits the pending work, which Nest runs before any module closes the database, so a deploy doesn't drop a mail already promised.
 - **A database failure in forgot is no longer logged as a lost mail:** it is `password_forgot` / `failed` with the database category (an error), apart from `password_reset_mail` / `unavailable`. The admin reset reports `emailSent: false` only for a mail failure; any other error surfaces.
+
+## D101: Issue #24 rate limits conversions (2026-12-03)
+
+Issue #24: `RATE_LIMIT_POLICIES` covered login, registration, profiles, lists, history and deletion status, but not the two conversion routes. A few signed-in users could each send 10 MiB files as fast as they liked, keep the two worker threads busy, fill the queue (so every user's conversions ran out of time with 504) and fill the temp area with results and pending copies. Specs 2.0–2.2 name no limit and no `429` for conversions, so this is an addition to the contract, made in agreement with the mentor like D82, D89 and D96; `docs/specs/` stays verbatim.
+
+- **Two policies, from config:** `conversion_user` (10 per user per minute, `CONVERSION_RATE_LIMIT_USER_PER_MINUTE`) and `conversion_ip` (30 per IP per minute, `CONVERSION_RATE_LIMIT_IP_PER_MINUTE`), the numbers the issue proposed. Over either is `429 too_many_requests` with `Retry-After`. They are configurable because the e2e suites convert dozens of files with one user, and so that a deployment can size them to its pool.
+- **One budget for text and image.** Both `POST /api/convert` and `POST /api/images/convert` declare the same two policies, so they share their counters: they share one worker pool, and splitting the budget would double what one user can queue. The `GET …/formats` lists stay unlimited (no file, no worker).
+- **Every request counts**, not only successful conversions: receiving and refusing a 10 MiB upload costs about as much as converting it. Requests refused by the limit itself are not counted (D29).
+- **Where:** in the authorization chain, like every route limit: session → CSRF → user limit → IP limit → RBAC (D48, D50). So a `429` comes before the body is read and writes no history row (D65), and a user without the permission who is also over the limit gets `429` rather than `403`, as on every other limited route.
+
+## D102: A full conversion pool turns work away before it starts (2026-12-03, amends D67)
+
+D67 let piscina queue up to threads² tasks (`maxQueue: 'auto'`) and mapped a full queue to `converter_failed`. That refusal came only after the whole upload was on disk, wrote an `error` history row, and queued tasks spent their own 30 s timeout waiting.
+
+- **Slots per instance:** at most `TRANSFORMATION_WORKER_THREADS + TRANSFORMATION_QUEUE_SIZE` conversions run or wait at once (default 2 + 2). That is a shorter queue than D67's threads² (2 + 4 with two threads, 8 + 64 with eight): a conversion that would wait behind many others mostly runs out of its 30 s anyway, so a quick `503` with `Retry-After` serves the client better than a late `504`. It doesn't grow with the thread count; raise `TRANSFORMATION_QUEUE_SIZE` with the threads if needed. `TransformationPool` counts the slots (`ConversionSlots`), and piscina's `maxQueue` is set to the queue size. If piscina refused a task anyway, that stays D67's `converter_failed` (503 with an `error` row).
+- **Checked twice in `TransformationService.handle()`:** before the upload is read (a full pool doesn't even receive the file), and again right after it, when a slot is taken for the conversion. The slot is given back once the result is opened, whatever happens. **An upload doesn't hold a slot:** if it did, a few clients sending slowly could keep every slot and block everyone else.
+- **The answer is `503 conversion_busy` with `Retry-After: 5`**, a new code. `503`, not `429`: the client didn't do anything wrong; the instance is out of capacity, whoever is asking. It writes no history row (no conversion started, D65) and logs one `transformation` event with `result: busy`, the user id and the type.
+- The timeout still includes queue time (D67), but at most `TRANSFORMATION_QUEUE_SIZE` conversions can be waiting.
+
+## D103: Fixes from the PR review of issue #24 (2026-12-03, amends D102)
+
+`/code-review medium main...HEAD` found four issues, all fixed; `/security-review` found nothing.
+- **A busy refusal spent the client's rate-limit budget.** The guard counts `conversion_user` and `conversion_ip` before `handle()` runs, so a client that obeyed `Retry-After: 5` during a minute of saturation used up its 10 conversions on `503`s and was then `429` after the pool freed up. `handle()` now gives both hits back (`RateLimiter.release()`) when it answers `conversion_busy`; a failed refund is ignored, and the hit leaves its window on schedule. Every conversion route therefore must declare those two limits (CLAUDE.md), the test probe route included.
+- **D102 claimed the default capacity was unchanged.** It is smaller than piscina's `auto` queue (threads²); D102 now says so and why.
+- **D102 called piscina's `maxQueue` a backstop that maps to `conversion_busy`.** It doesn't: a refusal by piscina itself is still D67's `converter_failed`. The comment and D102 now say that, rather than the code pretending otherwise.
+- **A unit test depended on `/tmp/area/out` not existing** on the machine; it now uses a fresh random path.
+
+## D104: One user gets at most one conversion slot at a time (2026-12-03, amends D102)
+
+After D101–D103, one user within their 10 a minute could still start about eight 30 s conversions a minute: enough to keep every slot of an instance (2 threads + 2 queued) taken, so everyone else got `503 conversion_busy`. The issue said "a few users can saturate CPU"; with a pool this small, one could.
+- **A per-user share:** `ConversionSlots` also counts slots per user, at most `CONVERSION_MAX_CONCURRENT_PER_USER` (default 1) per instance. Filling an instance now takes as many users as it has slots. A user who wants several results sends them one after another; nothing in the specs asks for parallel conversions by one user.
+- **Checked where the pool is checked (D102):** before the upload is read and when the slot is taken. The user's own limit is reported first.
+- **The answer is `429 conversions_in_progress` with `Retry-After: 5`**, a new code: unlike a full pool, it is the caller's own doing, so `429` rather than `503`. Like a busy refusal it writes no history row and logs `transformation` / `user_busy` with the user id and type. Unlike one, it keeps the conversion limits' hits (D106).
+- The count lives in one process, like the slots. With several instances a user gets one slot on each.
+
+## D105: Saved copies waiting for storage have a quota (2026-12-03)
+
+`save=true` keeps a copy of the result (up to the direction's output limit, 50 MiB) in the temp area's `pending/` until the worker writes it (spec 2.4, D79). If storage is down that is up to a day (D81). The rate limit only slowed how fast copies piled up, about 500 MiB a minute per user.
+- **Two limits, read from the `pending` history rows** (`PendingQuota`): `TRANSFORMATION_PENDING_MAX_BYTES_PER_USER` (100 MiB, two of the largest results) and `TRANSFORMATION_PENDING_MAX_BYTES` (1 GiB, everyone together). One query sums `output_size` over `storage_status = 'pending'`, served by `idx_transformations_storage_status_until`, so no migration. The rows are the queue (D79), so they are the true measure, also for instances that share `TRANSFORMATION_TEMP_DIR`.
+- **Over a limit, the conversion still succeeds.** The file is returned and the save ends as `X-Save-Status: error` with no key, the answer spec 2.4 already gives when no copy can be made. No new code, no new status. A quota that can't be read (the database) does the same. The `transformation` log line says why: `saveError` is `quota`, `quota_unavailable` or `copy_failed`; it is not stored.
+- **Not exact under concurrency:** conversions finishing at once can all pass the check. A user can exceed their limit by their share (D104) times the largest result on each instance, and the total by every slot of every instance; an atomic reservation would need a lock on every save, which this doesn't justify. The query runs under a transaction-local 2 s `statement_timeout`, like the list queries, because it runs while the user's slot is held; a timeout counts as `quota_unavailable` (D106).
+- **A few users can fill the total:** 1 GiB is ten users' worth. While storage is slow or down, eleven users who fill their quota make every other save `error` until the worker catches up (logged as `saveError: quota`). That is the point of a total: the disk stays bounded, and conversions themselves still succeed. Size `TRANSFORMATION_PENDING_MAX_BYTES` to the disk, not to the user count.
+- The limits count copies waiting for storage, not stored files: those live in object storage and leave with retention (D79).
+
+## D106: Fixes from the second PR review of issue #24 (2026-12-03, amends D103, D104, D105)
+
+`/code-review medium 2b7ae0f...HEAD` (D104–D105) found one bug and five nits, all fixed; `/security-review` found nothing.
+- **Refunding a `user_busy` refusal let one user upload without limit.** All of a user's simultaneous requests pass the early check, each upload is read, one converts, and the rest were refused with their hits given back (D103), so the minute's budget never ran out. Only a full pool (`busy`) gives hits back now: the instance's capacity isn't the caller's doing, their own conversions in progress are.
+- **The quota query could hold a slot for as long as the database stalls:** it now runs under a transaction-local 2 s `statement_timeout` (D105).
+- **D105's overshoot bound held only on one instance;** it now says per instance, and that the total can overshoot by every slot. Known-gaps and D105 also record that a few users can fill the total.
+- **The persistent `app_test` keeps every suite's pending rows** (the workers are off in tests), so the global total would eventually refuse saves in later runs. `.env.test` sets it to its maximum; the e2e quota test uses the per-user limit with a fresh user.
+- **The e2e busy tests slept 300 ms** and assumed the hanging conversion had its slot by then; they now poll `TransformationPool.check()` until it has.

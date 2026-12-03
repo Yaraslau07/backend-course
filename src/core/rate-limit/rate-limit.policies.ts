@@ -145,6 +145,18 @@ export const RATE_LIMIT_POLICIES = {
     windowSeconds: 60,
     spec: '2.3 §1.6: history reads, 60 per user per minute',
   },
+  conversion_user: {
+    by: 'user',
+    limit: (get) => get('CONVERSION_RATE_LIMIT_USER_PER_MINUTE'),
+    windowSeconds: 60,
+    spec: 'D101 conversions (text and image together): per user per minute, from config (default 10)',
+  },
+  conversion_ip: {
+    by: 'ip',
+    limit: (get) => get('CONVERSION_RATE_LIMIT_IP_PER_MINUTE'),
+    windowSeconds: 60,
+    spec: 'D101 conversions (text and image together): per IP per minute, from config (default 30)',
+  },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type RateLimitPolicyName = keyof typeof RATE_LIMIT_POLICIES;

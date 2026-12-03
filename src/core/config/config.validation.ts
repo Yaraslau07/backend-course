@@ -253,6 +253,32 @@ export const configSchema = Joi.object<AppConfig>({
     .min(1)
     .max(32)
     .default(2),
+  TRANSFORMATION_QUEUE_SIZE: Joi.number().integer().min(0).max(1024).default(2),
+  CONVERSION_MAX_CONCURRENT_PER_USER: Joi.number()
+    .integer()
+    .min(1)
+    .max(64)
+    .default(1),
+  TRANSFORMATION_PENDING_MAX_BYTES_PER_USER: Joi.number()
+    .integer()
+    .min(1)
+    .max(1024 ** 4)
+    .default(100 * 1024 * 1024),
+  TRANSFORMATION_PENDING_MAX_BYTES: Joi.number()
+    .integer()
+    .min(1)
+    .max(1024 ** 4)
+    .default(1024 * 1024 * 1024),
+  CONVERSION_RATE_LIMIT_USER_PER_MINUTE: Joi.number()
+    .integer()
+    .min(1)
+    .max(10_000)
+    .default(10),
+  CONVERSION_RATE_LIMIT_IP_PER_MINUTE: Joi.number()
+    .integer()
+    .min(1)
+    .max(10_000)
+    .default(30),
 
   /* SMTP */
   STORAGE_LOCAL_ROOT: Joi.string().min(1).default('.storage'),

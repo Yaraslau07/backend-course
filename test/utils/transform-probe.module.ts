@@ -15,6 +15,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { CurrentUserId } from '@/core/authorization/current-user';
 import { RequirePermission } from '@/core/authorization/route-access';
 import { AppException } from '@/core/errors/app.exception';
+import { RateLimit } from '@/core/rate-limit/rate-limit.decorator';
 import { ConverterRegistry } from '@/modules/transformations/converter-registry';
 import {
   type ConversionOperation,
@@ -72,6 +73,8 @@ class TransformProbeController {
   @Post()
   @HttpCode(200)
   @RequirePermission('transformations', 'convert')
+  // Like the real endpoints (D101): a busy refusal gives these hits back (D102).
+  @RateLimit('conversion_user', 'conversion_ip')
   convert(
     @CurrentUserId() userId: string,
     @Req() request: FastifyRequest,

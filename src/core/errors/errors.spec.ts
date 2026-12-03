@@ -47,6 +47,8 @@ describe('ERROR_CATALOGUE', () => {
       ['invalid_cursor', 400],
       ['file_not_ready', 409],
       ['authorization_unavailable', 503],
+      ['conversion_busy', 503],
+      ['conversions_in_progress', 429],
     ];
     for (const [code, status] of expected) {
       expect(ERROR_CATALOGUE).toHaveProperty([code, 'status'], status);
