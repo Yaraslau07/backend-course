@@ -44,6 +44,7 @@ export interface AppConfig {
   LOGIN_CHALLENGE_HMAC_KEY: string;
   EMAIL_CHANGE_HMAC_KEY: string;
   DELETION_CHALLENGE_HMAC_KEY: string;
+  PASSWORD_RESET_HMAC_KEY: string;
 
   /* Admin user list cursor key ring */
   USER_LIST_CURSOR_ACTIVE_KEY_ID: string;

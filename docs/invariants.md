@@ -26,13 +26,13 @@ Every transaction that touches more than one of these locks them **in this order
 
 1. `rbac_policy_state` (the shared RBAC invariant lock: role assignments, blocking, deletion)
 2. `users` row
-3. challenge row (registration, login, email change, deletion)
+3. challenge row (registration, login, email change, deletion, password reset)
 4. session row (`auth_sessions`; refresh takes the user row `FOR SHARE`, D90)
 5. job row (`deletion_jobs`, `storage_cleanup_jobs`)
 
 Transactions are explicit (`dataSource.transaction(async (manager) => …)`); no ambient `@Transactional()`.
 
-## Email challenges (registration, login, email change, deletion)
+## Email challenges (registration, login, email change, deletion, password reset)
 
 Shared semantics. Each scenario has **its own HMAC key**.
 
@@ -42,11 +42,12 @@ Shared semantics. Each scenario has **its own HMAC key**.
 - OTP attempts: 5. **The 5th attempt is still checked** and can succeed. A wrong 5th gives `400` and consumes the challenge as `attempts_exhausted`; the next request gives `429`. Magic links have no counter.
 - Resend: at most once per 60 s from `last_sent_at` (`429` with the remaining seconds). It replaces `secret_hash`, resets `attempts` and restarts the TTL; the old secret stops working.
 - One outstanding challenge per user per scenario (partial unique index). A new one consumes the old as `replaced`.
-- `consumed_reason`: `confirmed`, `replaced`, `attempts_exhausted`, `user_inactive`, `admin_override` (no longer produced since admin email writes were removed, D85; kept in the enum), `email_conflict`, `job_exists`. `replaced` also marks the open `login` and `deletion` challenges an email change ends, since their secrets went to the old address (D86, D87).
+- `consumed_reason`: `confirmed`, `replaced`, `attempts_exhausted`, `user_inactive`, `admin_override` (no longer produced since admin email writes were removed, D85; kept in the enum), `email_conflict`, `job_exists`. `replaced` also marks the open `login` and `deletion` challenges an email change ends, since their secrets went to the old address (D86, D87), and the open `login`, `email_change`, `deletion` and `password_reset` challenges any password write ends (D96). An email change also ends the open `password_reset` link, and a block ends every open challenge as `user_inactive` (D100).
 - All of this is `ChallengeEngine` (D38): the flow locks the user, the engine locks the challenge, refusals come back as an `Outcome` so counted attempts commit.
 - Mail goes through `MailService.sendChallenge()` (2 s limit). A failure is `MailUnavailableError` (a 503); flows catch it to add the safe fields below (D33).
 - Commit **before** SMTP. If SMTP fails after the commit, return `503` with `confirmationRequired`, `method`, the id and `retryAfterSeconds`, and keep the challenge. The secret is never in a response.
 - Responses: `202 { confirmationRequired: true, method, attemptId|challengeId, expiresInSeconds: 600, resendAfterSeconds: 60 }`.
+- **Password reset is the exception (D97):** forgot answers one fixed `202` for every email, with no challenge id, before any lookup (the challenge and mail follow, or nothing does); the reset is by link only (D100); every reset refusal is `400 invalid_challenge`. No answer tells whether an account exists.
 - Use claim-then-act for single-use consumption: a conditional `UPDATE … WHERE consumed_at IS NULL`, then check `affected`.
 
 ## Authorization chain (every protected route)
@@ -130,7 +131,7 @@ email (cleartext), password, password hash, OTP, magic-link token, HMAC, JWT, `C
 
 ## Keys (all different, each ≥ 32 random bytes, base64url)
 
-`JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `REGISTRATION_CHALLENGE_HMAC_KEY`, `LOGIN_CHALLENGE_HMAC_KEY`, `EMAIL_CHANGE_HMAC_KEY`, `DELETION_CHALLENGE_HMAC_KEY`, `LOG_PSEUDONYM_HMAC_KEY`, `RATE_LIMIT_KEY_HMAC_KEY`, and every key in `USER_LIST_CURSOR_HMAC_KEYS`. Validated at boot (`src/core/config/config.validation.ts`). HMAC inputs use domain prefixes (for example `users-list-cursor`, `users-list-query`).
+`JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `REGISTRATION_CHALLENGE_HMAC_KEY`, `LOGIN_CHALLENGE_HMAC_KEY`, `EMAIL_CHANGE_HMAC_KEY`, `DELETION_CHALLENGE_HMAC_KEY`, `PASSWORD_RESET_HMAC_KEY`, `LOG_PSEUDONYM_HMAC_KEY`, `RATE_LIMIT_KEY_HMAC_KEY`, and every key in `USER_LIST_CURSOR_HMAC_KEYS`. Validated at boot (`src/core/config/config.validation.ts`). HMAC inputs use domain prefixes (for example `users-list-cursor`, `users-list-query`).
 
 ## Rate limits
 

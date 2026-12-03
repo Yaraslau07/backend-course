@@ -1,6 +1,7 @@
 import { isEmail } from 'class-validator';
 
 import { AppException } from '@/core/errors/app.exception';
+import { meetsPasswordPolicy } from '@/modules/auth/dto/password-policy';
 import { stepUpPassword } from '@/modules/auth/step-up';
 import {
   parseToken,
@@ -77,6 +78,25 @@ export function emailChangeInput(raw: unknown): {
   return {
     newEmail: normalizedEmail(input.newEmail),
     password: stepUpPassword(input.password),
+  };
+}
+/**
+ * `{ currentPassword, newPassword }`, both required (issue #25, D96). The new one meets the
+ * registration policy; neither is trimmed (D40).
+ */
+export function passwordChangeInput(raw: unknown): {
+  currentPassword: string;
+  newPassword: string;
+} {
+  const input = objectInput(raw, ['currentPassword', 'newPassword']);
+  if (
+    Object.keys(input).length !== 2 ||
+    !meetsPasswordPolicy(input.newPassword)
+  )
+    bad();
+  return {
+    currentPassword: stepUpPassword(input.currentPassword),
+    newPassword: input.newPassword,
   };
 }
 export function challengeInput(

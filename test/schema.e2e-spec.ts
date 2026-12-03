@@ -271,6 +271,7 @@ describe('Part 1 database schema (e2e)', () => {
     ['login_challenges', ''],
     ['email_change_challenges', 'new@schema-spec.invalid'],
     ['deletion_challenges', ''],
+    ['password_reset_challenges', ''],
   ])('%s', (table, newEmail) => {
     const extraColumn = newEmail ? ', new_email' : '';
     const extraValue = newEmail ? `, '${newEmail}'` : '';
@@ -961,6 +962,11 @@ describe('Part 1 database schema (e2e)', () => {
         '(user_id)',
       ],
       ['idx_deletion_challenges_user', 'deletion_challenges', '(user_id)'],
+      [
+        'idx_password_reset_challenges_user',
+        'password_reset_challenges',
+        '(user_id)',
+      ],
       ['idx_auth_sessions_user_id', 'auth_sessions', '(user_id)'],
       ['idx_auth_sessions_expires_at', 'auth_sessions', '(expires_at)'],
       ['idx_auth_sessions_revoked_at', 'auth_sessions', '(revoked_at)'],

@@ -1,9 +1,10 @@
-/** The four email-challenge scenarios (specs 1.0, 1.2, 1.5, 1.6). */
+/** The email-challenge scenarios (specs 1.0, 1.2, 1.5, 1.6; password reset: issue #25, D97). */
 export type ChallengeScenario =
   | 'registration'
   | 'login'
   | 'email_change'
-  | 'deletion';
+  | 'deletion'
+  | 'password_reset';
 
 export type ChallengeMailInput =
   | { scenario: ChallengeScenario; method: 'otp'; code: string }
@@ -30,6 +31,7 @@ export const MAGIC_LINK_PATHS = {
   login: '/auth/login/confirm',
   email_change: '/account/email/confirm',
   deletion: '/account/deletion/confirm',
+  password_reset: '/auth/password/reset',
 } as const satisfies Record<ChallengeScenario, string>;
 
 const COPY: Record<ChallengeScenario, { subject: string; action: string }> = {
@@ -45,6 +47,10 @@ const COPY: Record<ChallengeScenario, { subject: string; action: string }> = {
   deletion: {
     subject: 'Confirm deleting your account',
     action: 'confirm deleting your account',
+  },
+  password_reset: {
+    subject: 'Reset your password',
+    action: 'set a new password',
   },
 };
 
@@ -113,6 +119,7 @@ export function renderChallengeMail(
 export const ACCOUNT_NOTICES = [
   'email_change_requested',
   'email_changed',
+  'password_changed',
 ] as const;
 export type AccountNotice = (typeof ACCOUNT_NOTICES)[number];
 
@@ -131,6 +138,13 @@ const NOTICES: Record<AccountNotice, { subject: string; lines: string[] }> = {
       'The email address of your account was changed. This address no longer receives its mail.',
       'Every other session on the account was signed out.',
       'If this was not you, contact support.',
+    ],
+  },
+  password_changed: {
+    subject: 'Your password was changed',
+    lines: [
+      'The password of your account was changed, and every other session on it was signed out.',
+      'If this was not you, reset your password with "Forgot password" and contact support.',
     ],
   },
 };

@@ -25,6 +25,8 @@ import {
 import { MailService, MailUnavailableError } from '@/core/mail/mail.service';
 import { StepUpAuth } from '@/modules/auth/step-up';
 import { AuthSessions } from '@/modules/auth/auth-sessions';
+import { PasswordHasher } from '@/modules/auth/password-hasher';
+import { PasswordWriter } from '@/modules/auth/password-writer';
 import {
   TokenService,
   type TokenPair,
@@ -36,6 +38,7 @@ import {
   normalizePatch,
   emailChangeInput,
   challengeInput,
+  passwordChangeInput,
 } from './update-input';
 import { validateUserId } from './user-list-query';
 import { uuidOrNull } from './user-ids';
@@ -60,7 +63,56 @@ export class UsersUpdateService {
     private readonly tokens: TokenService,
     private readonly mail: MailService,
     private readonly sessions: AuthSessions,
+    private readonly hasher: PasswordHasher,
+    private readonly passwords: PasswordWriter,
   ) {}
+
+  /**
+   * Issue #25 (D96), the order of D84: owner, body, current password, and the new hash, all before
+   * the transaction (no argon2 under a lock, D40). Then, under the user lock, the password is still
+   * the one checked, the writer replaces it (session-version bump, open challenges ended), and this
+   * session moves one step on and is re-signed before commit: every other device is signed out,
+   * this one keeps working, as after an email change (D83). The owner is told, best effort.
+   */
+  async changePassword(
+    actor: string,
+    target: string,
+    raw: unknown,
+    sessionId: string,
+  ): Promise<TokenPair> {
+    this.self(actor, target, 'UsersUpdate.passwordChange');
+    const { currentPassword, newPassword } = passwordChangeInput(raw);
+    const verified = await this.stepUp.verify(
+      actor,
+      currentPassword,
+      'UsersUpdate.passwordChange',
+    );
+    const hash = await this.hasher.hash(newPassword);
+    const { pair, email } = await this.db.transaction(async (manager) => {
+      const row = await this.lock(manager, actor);
+      if (row.status !== 'active') throw new AppException('conflict');
+      await this.stepUp.assertCurrent(manager, actor, verified);
+      const version = await this.passwords.replace(manager, actor, hash);
+      const session = await this.sessions.advance(manager, actor, sessionId);
+      // The session ended meanwhile (logout elsewhere, reuse): nothing changes.
+      if (!session) throw new AppException('invalid_session');
+      return {
+        pair: this.tokens.issuePair(actor, version, session),
+        email: row.email,
+      };
+    });
+    this.logger.log(
+      {
+        event: 'password_change',
+        actorUserId: actor,
+        result: 'success',
+        sessionsRevoked: true,
+      },
+      'password changed',
+    );
+    void this.notify(email, 'password_changed');
+    return pair;
+  }
 
   async patch(
     actor: string,
@@ -107,18 +159,19 @@ export class UsersUpdateService {
         );
         if (statusChanged && input.status === 'blocked') {
           await assertRbacManagerRemains(manager);
-          await this.challenges.consumeOutstanding(
-            manager,
+          // Every open challenge ends with the block, so none survives an unblock (D100).
+          for (const scenario of [
             'login',
-            row.id,
-            'user_inactive',
-          );
-          await this.challenges.consumeOutstanding(
-            manager,
             'email_change',
-            row.id,
-            'user_inactive',
-          );
+            'deletion',
+            'password_reset',
+          ] as const)
+            await this.challenges.consumeOutstanding(
+              manager,
+              scenario,
+              row.id,
+              'user_inactive',
+            );
         }
         if (statusChanged) {
           await manager.query(
@@ -273,9 +326,14 @@ export class UsersUpdateService {
             [actor, checked.value.newEmail],
           );
           // Secrets already mailed to the old address must die with it: an open login challenge
-          // would otherwise sign in whoever holds the old mailbox, at the new session version.
-          // Inside the savepoint, so an email_conflict rolls this back too.
-          for (const scenario of ['login', 'deletion'] as const)
+          // would otherwise sign in whoever holds the old mailbox, at the new session version,
+          // and an open reset link would let them set the password (D100). Inside the savepoint,
+          // so an email_conflict rolls this back too.
+          for (const scenario of [
+            'login',
+            'deletion',
+            'password_reset',
+          ] as const)
             await this.challenges.consumeOutstanding(
               manager,
               scenario,
@@ -434,14 +492,17 @@ export class UsersUpdateService {
    */
   private async notify(
     to: string,
-    notice: 'email_change_requested' | 'email_changed',
+    notice: 'email_change_requested' | 'email_changed' | 'password_changed',
   ): Promise<void> {
     try {
       await this.mail.sendNotice(to, notice);
     } catch (error) {
       this.logger.warn(
         {
-          event: 'email_change_notice',
+          event:
+            notice === 'password_changed'
+              ? 'password_changed_notice'
+              : 'email_change_notice',
           notice,
           result: 'unavailable',
           reason:
@@ -465,9 +526,13 @@ export class UsersUpdateService {
       `UsersUpdate.${operation}`,
     );
   }
-  private self(actor: string, target: string): void {
+  private self(
+    actor: string,
+    target: string,
+    operation = 'UsersUpdate.emailChange',
+  ): void {
     validateUserId(target);
-    this.ownership.assertOwner(actor, target, 'UsersUpdate.emailChange');
+    this.ownership.assertOwner(actor, target, operation);
   }
   private async lock(
     manager: EntityManager,

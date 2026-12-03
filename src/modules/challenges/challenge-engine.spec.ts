@@ -53,6 +53,13 @@ describe('CHALLENGE_SCENARIOS', () => {
         idField: 'challengeId',
         tokenCarriesId: true,
       }) as unknown,
+      password_reset: expect.objectContaining({
+        table: 'password_reset_challenges',
+        hmacKey: 'PASSWORD_RESET_HMAC_KEY',
+        idField: 'challengeId',
+        tokenCarriesId: true,
+        logIds: true,
+      }) as unknown,
     });
   });
 });

@@ -113,3 +113,24 @@ POST {{baseUrl}}/auth/logout
 ### Logout from an untrusted origin: 403 csrf_rejected
 POST {{baseUrl}}/auth/logout
 Origin: https://evil.example
+
+# --- Forgot password (issue #25, D97). Forgot answers the same 202 for any email, with no id.
+
+### Forgot: always the same 202; a reset link goes to the address only if it has an active account.
+# Ask again after 60 s for a new link (the old one stops working).
+POST {{baseUrl}}/auth/password/forgot
+Content-Type: application/json
+
+{"email": "user@example.com"}
+
+### Reset with the token from the link fragment: 204, no cookies; every session is signed out
+POST {{baseUrl}}/auth/password/reset
+Content-Type: application/json
+
+{"token": "<token-from-link>", "newPassword": "new horse 2"}
+
+### A wrong, expired or used token: always 400 invalid_challenge
+POST {{baseUrl}}/auth/password/reset
+Content-Type: application/json
+
+{"token": "00000000-0000-4000-8000-000000000000.not-the-secret", "newPassword": "new horse 2"}

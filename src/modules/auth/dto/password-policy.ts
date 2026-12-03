@@ -23,6 +23,17 @@ function rule(
     });
 }
 
+/** The same policy as a plain check, for bodies parsed without a DTO (issue #25, D96). */
+export function meetsPasswordPolicy(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    length(value) >= PASSWORD_MIN_LENGTH &&
+    length(value) <= PASSWORD_MAX_LENGTH &&
+    /\p{L}/u.test(value) &&
+    /\p{Nd}/u.test(value)
+  );
+}
+
 /**
  * Spec 1.0: at least 8 characters, at least one letter of any alphabet and one digit. An over-long
  * password is rejected, never cut (D40). The value is checked as sent: never trimmed or normalized.

@@ -207,6 +207,50 @@ export class UsersUpdateController {
     this.cookies.set(reply, pair);
     return profile;
   }
+  @Post('password')
+  @HttpCode(204)
+  @RequirePermission('users', 'update')
+  @RateLimit('password_change_user')
+  @ApiOperation({
+    summary:
+      'Change your password (self only, current password required). Signs out every other session and sets a new cookie pair',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['currentPassword', 'newPassword'],
+      additionalProperties: false,
+      properties: {
+        currentPassword: { type: 'string', format: 'password', maxLength: 128 },
+        newPassword: {
+          type: 'string',
+          format: 'password',
+          minLength: 8,
+          maxLength: 128,
+          description: 'At least one letter and one digit; nothing is trimmed.',
+        },
+      },
+    },
+  })
+  async changePassword(
+    @CurrentUserId() actor: string,
+    @Param('userId') target: string,
+    @Body() body: unknown,
+    @Req() request: FastifyRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ): Promise<void> {
+    // The guard's access check named the session (D90); without it the chain didn't run.
+    if (!request.authSessionId)
+      throw new AppException('authorization_unavailable');
+    const pair = await this.users.changePassword(
+      actor,
+      target,
+      body,
+      request.authSessionId,
+    );
+    // The bump ended the cookie this request came with: replace both (D83, D96).
+    this.cookies.set(reply, pair);
+  }
   @Put('photo')
   @RequirePermission('users', 'update')
   @RateLimit('user_update')
