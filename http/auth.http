@@ -113,3 +113,30 @@ POST {{baseUrl}}/auth/logout
 ### Logout from an untrusted origin: 403 csrf_rejected
 POST {{baseUrl}}/auth/logout
 Origin: https://evil.example
+
+# --- Forgot password (issue #25, D97). Every forgot/resend answers the same 202, real account or not.
+@resetChallengeId = <challengeId-from-forgot-202>
+
+### Forgot: 202 with a challengeId; the code goes to the address only if it has an active account
+POST {{baseUrl}}/auth/password/forgot
+Content-Type: application/json
+
+{"email": "user@example.com"}
+
+### Resend the reset mail (after 60 s; earlier requests are accepted and send nothing)
+POST {{baseUrl}}/auth/password/forgot/resend
+Content-Type: application/json
+
+{"challengeId": "{{resetChallengeId}}"}
+
+### Reset with the code: 204, no cookies; every session is signed out, log in with the new password
+POST {{baseUrl}}/auth/password/reset
+Content-Type: application/json
+
+{"challengeId": "{{resetChallengeId}}", "code": "123456", "newPassword": "new horse 2"}
+
+### A wrong, expired or unknown code: always 400 invalid_challenge
+POST {{baseUrl}}/auth/password/reset
+Content-Type: application/json
+
+{"challengeId": "00000000-0000-4000-8000-000000000000", "code": "000000", "newPassword": "new horse 2"}

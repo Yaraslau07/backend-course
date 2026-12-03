@@ -68,7 +68,7 @@ One row per login (issue #26, D90). No token, IP or user agent is stored.
 
 ## Email challenges
 
-Four tables with the same columns: `registration_challenges`, `login_challenges`, `email_change_challenges`, `deletion_challenges` (D13).
+Five tables with the same columns: `registration_challenges`, `login_challenges`, `email_change_challenges`, `deletion_challenges`, and `password_reset_challenges` (issue #25, D97) (D13).
 
 | Column | Type | Notes |
 |---|---|---|

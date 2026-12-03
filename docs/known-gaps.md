@@ -89,7 +89,9 @@ A running list of what's still outstanding. Check it before assuming something i
 - **Logout over its limit** (`logout_ip`, D95) clears the cookies but doesn't revoke the session; it is logged (`logout`, `rate_limited`), and the session ends at its own expiry.
 - **Logout during a database outage** clears the cookies but can't revoke the session; it is logged (`logout`, `unavailable`), and the session ends at its own expiry or the next replay.
 - **The access token is not rotated:** it stays valid for its 15 minutes unless its session is revoked or the user's version is bumped; every request checks both.
-- **Only an email change and a block bump the session version.** A future password change should bump it too.
+- **Every password write bumps the session version (D96)**, as an email change and a block do: a change keeps only the calling device, a reset and an admin reset keep none.
+- **Forgot-password timing (D97):** the mail is sent after the answer and the reset hashes before any lookup, but a real account's forgot request still runs one more INSERT than a decoy's. The difference is milliseconds against network noise; closing it fully would need a fixed-delay answer.
+- **Blocking doesn't consume an open password-reset challenge;** it can't be used anyway, since a reset needs an `active` user, and it expires in 10 minutes.
 - **The refresh / email-change race of D87 is closed:** refresh now takes the user row `FOR SHARE`, so it waits for a confirm or a block and then sees the new version (D90).
 - **Key rotation:** `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` are single keys. Changing one signs everyone out of that kind of token; there is no key ring like the user-list cursor has.
 

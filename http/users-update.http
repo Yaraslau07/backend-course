@@ -95,3 +95,18 @@ PATCH {{baseUrl}}/users/{{userId}}
 Content-Type: application/json
 
 {"displayName": "first", "displayName": "second"}
+
+### Change your password (issue #25, D96): 204 + new cookies; every other device is signed out
+POST {{baseUrl}}/users/{{userId}}/password
+Content-Type: application/json
+
+{"currentPassword": "correct horse 1", "newPassword": "new horse 2"}
+
+### A wrong current password: 403 reauthentication_failed (5 in 15 minutes, then 429)
+POST {{baseUrl}}/users/{{userId}}/password
+Content-Type: application/json
+
+{"currentPassword": "not my password 1", "newPassword": "new horse 2"}
+
+### Admin reset (users update_any, D98): 202 {"emailSent": true}; the old password stops working
+POST {{baseUrl}}/admin/users/{{targetUserId}}/password-reset
