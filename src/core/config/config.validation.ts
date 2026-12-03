@@ -14,6 +14,7 @@ export const SECRET_KEY_NAMES = [
   'LOGIN_CHALLENGE_HMAC_KEY',
   'EMAIL_CHANGE_HMAC_KEY',
   'DELETION_CHALLENGE_HMAC_KEY',
+  'PASSWORD_RESET_HMAC_KEY',
   'LOG_PSEUDONYM_HMAC_KEY',
   'RATE_LIMIT_KEY_HMAC_KEY',
 ] as const satisfies readonly (keyof AppConfig)[];
@@ -193,6 +194,7 @@ export const configSchema = Joi.object<AppConfig>({
   LOGIN_CHALLENGE_HMAC_KEY: secretKey(),
   EMAIL_CHANGE_HMAC_KEY: secretKey(),
   DELETION_CHALLENGE_HMAC_KEY: secretKey(),
+  PASSWORD_RESET_HMAC_KEY: secretKey(),
 
   /* Cursor / log */
   USER_LIST_CURSOR_ACTIVE_KEY_ID: Joi.string().pattern(KID).required(),
@@ -207,6 +209,7 @@ export const configSchema = Joi.object<AppConfig>({
   LOGIN_EMAIL_CONFIRMATION_METHOD: method(),
   EMAIL_CHANGE_METHOD: method(),
   DELETION_CONFIRMATION_METHOD: method(),
+  PASSWORD_RESET_METHOD: method(),
   REGISTRATION_RATE_LIMIT_PER_HOUR: Joi.number()
     .integer()
     .min(1)

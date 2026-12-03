@@ -12,6 +12,7 @@ const SCENARIOS: ChallengeScenario[] = [
   'login',
   'email_change',
   'deletion',
+  'password_reset',
 ];
 const TOKEN = 'b0d6b9f0-attempt.Qm9va3NoZWxmLXRva2VuLXdpdGgtMzItYnl0ZXM';
 
@@ -105,6 +106,23 @@ describe('renderNoticeMail() (issue #27, D85)', () => {
 
   it('tells the owner other sessions were signed out after a change', () => {
     expect(renderNoticeMail('email_changed', AT).text).toMatch(/signed out/i);
+  });
+
+  it('tells the owner a password change signed out other sessions, and how to recover (D96)', () => {
+    const { subject, text } = renderNoticeMail('password_changed', AT);
+    expect(subject).toMatch(/password was changed/i);
+    expect(text).toMatch(/signed out/i);
+    expect(text).toMatch(/forgot password/i);
+  });
+
+  it('opens the password-reset page from a reset link (D97)', () => {
+    const mail = renderChallengeMail(
+      { scenario: 'password_reset', method: 'magic_link', token: TOKEN },
+      'https://app.example.test',
+    );
+    expect(mail.text).toContain(
+      'https://app.example.test/auth/password/reset#token=',
+    );
   });
 
   it('tells the owner a request needs their new address to confirm', () => {

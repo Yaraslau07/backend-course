@@ -37,6 +37,7 @@ const validEnv = (): Record<string, string> => ({
   LOGIN_CHALLENGE_HMAC_KEY: key(),
   EMAIL_CHANGE_HMAC_KEY: key(),
   DELETION_CHALLENGE_HMAC_KEY: key(),
+  PASSWORD_RESET_HMAC_KEY: key(),
   LOG_PSEUDONYM_HMAC_KEY: key(),
   RATE_LIMIT_KEY_HMAC_KEY: key(),
   USER_LIST_CURSOR_ACTIVE_KEY_ID: 'k1',

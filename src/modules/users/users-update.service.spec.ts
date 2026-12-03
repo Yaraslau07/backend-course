@@ -14,6 +14,8 @@ import { Logger } from '@nestjs/common';
 import { StepUpAuth } from '@/modules/auth/step-up';
 import { TokenService } from '@/modules/auth/tokens/token.service';
 import { AuthSessions } from '@/modules/auth/auth-sessions';
+import { PasswordHasher } from '@/modules/auth/password-hasher';
+import { PasswordWriter } from '@/modules/auth/password-writer';
 import { UsersUpdateService } from './users-update.service';
 import { PhotoNormalizer } from './photo-normalizer';
 import type { ProfileRow } from './safe-profile';
@@ -32,6 +34,8 @@ const row: ProfileRow = {
 };
 const PASSWORD = 'correct horse 1';
 const HASH = '$argon2id$current';
+const NEW_PASSWORD = 'new password 2';
+const NEW_HASH = '$argon2id$new';
 const PAIR = { access: 'a.b.c', refresh: 'd.e.f' };
 const SID = '7d1c2b3a-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
 const issued = {
@@ -104,6 +108,8 @@ function setup() {
   const sessions = {
     advance: jest.fn().mockResolvedValue({ id: SID, generation: 5 }),
   };
+  const hasher = { hash: jest.fn().mockResolvedValue(NEW_HASH) };
+  const passwords = { replace: jest.fn().mockResolvedValue(6) };
   const service = new UsersUpdateService(
     { query: sql, transaction } as unknown as DataSource,
     {
@@ -120,6 +126,8 @@ function setup() {
     tokens as unknown as TokenService,
     mail as unknown as MailService,
     sessions as unknown as AuthSessions,
+    hasher as unknown as PasswordHasher,
+    passwords as unknown as PasswordWriter,
   );
   return {
     service,
@@ -136,6 +144,8 @@ function setup() {
     tokens,
     mail,
     sessions,
+    hasher,
+    passwords,
   };
 }
 const start = (s: ReturnType<typeof setup>, newEmail = 'new@example.com') =>
@@ -679,5 +689,109 @@ describe('photo atomicity', () => {
       ['old-key', 'photo_cleared'],
     );
     expect(s.storage.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe('changePassword (issue #25, D96)', () => {
+  const change = (
+    s: ReturnType<typeof setup>,
+    body: unknown = { currentPassword: PASSWORD, newPassword: NEW_PASSWORD },
+    target = actor,
+  ) => s.service.changePassword(actor, target, body, SID);
+
+  it('checks the owner, the body and the current password, hashes before the transaction, then replaces the password and re-signs this session', async () => {
+    const s = setup();
+    expect(await change(s)).toBe(PAIR);
+
+    expect(s.ownership.assertOwner).toHaveBeenCalledWith(
+      actor,
+      actor,
+      'UsersUpdate.passwordChange',
+    );
+    expect(s.stepUp.verify).toHaveBeenCalledWith(
+      actor,
+      PASSWORD,
+      'UsersUpdate.passwordChange',
+    );
+    expect(s.hasher.hash).toHaveBeenCalledWith(NEW_PASSWORD);
+    // No argon2 under a lock (D40): both run before the transaction opens.
+    expect(s.hasher.hash.mock.invocationCallOrder[0]).toBeLessThan(
+      s.transaction.mock.invocationCallOrder[0],
+    );
+    const manager: unknown = expect.anything();
+    expect(s.stepUp.assertCurrent).toHaveBeenCalledWith(manager, actor, HASH);
+    expect(s.passwords.replace).toHaveBeenCalledWith(manager, actor, NEW_HASH);
+    expect(s.sessions.advance).toHaveBeenCalledWith(manager, actor, SID);
+    expect(s.tokens.issuePair).toHaveBeenCalledWith(actor, 6, {
+      id: SID,
+      generation: 5,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(s.mail.sendNotice).toHaveBeenCalledWith(
+      row.email,
+      'password_changed',
+    );
+  });
+
+  it("refuses someone else's account before reading the body or the password", async () => {
+    const s = setup();
+    s.ownership.assertOwner.mockImplementation(() => {
+      throw new AppException('forbidden');
+    });
+    await expect(change(s, {}, other)).rejects.toMatchObject({
+      code: 'forbidden',
+    });
+    expect(s.stepUp.verify).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['no body', undefined],
+    ['a missing current password', { newPassword: NEW_PASSWORD }],
+    ['a missing new password', { currentPassword: PASSWORD }],
+    [
+      'a short new password',
+      { currentPassword: PASSWORD, newPassword: 'abc1' },
+    ],
+    [
+      'a new password without a letter',
+      { currentPassword: PASSWORD, newPassword: '123456789' },
+    ],
+    [
+      'a new password without a digit',
+      { currentPassword: PASSWORD, newPassword: 'no digits here' },
+    ],
+    [
+      'an extra field',
+      { currentPassword: PASSWORD, newPassword: NEW_PASSWORD, email: 'x' },
+    ],
+  ])('answers %s with 400 before the password check', async (_, body) => {
+    const s = setup();
+    await expect(change(s, body)).rejects.toMatchObject({
+      code: 'bad_request',
+    });
+    expect(s.stepUp.verify).not.toHaveBeenCalled();
+    expect(s.hasher.hash).not.toHaveBeenCalled();
+  });
+
+  it('keeps a new password exactly as sent, spaces included (D40)', async () => {
+    const s = setup();
+    await change(s, { currentPassword: PASSWORD, newPassword: ' spaced 1 ' });
+    expect(s.hasher.hash).toHaveBeenCalledWith(' spaced 1 ');
+  });
+
+  it('rolls everything back when the calling session ended meanwhile', async () => {
+    const s = setup();
+    s.sessions.advance.mockResolvedValue(null);
+    await expect(change(s)).rejects.toMatchObject({ code: 'invalid_session' });
+    expect(s.tokens.issuePair).not.toHaveBeenCalled();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(s.mail.sendNotice).not.toHaveBeenCalled();
+  });
+
+  it('refuses an account that is no longer active, writing nothing', async () => {
+    const s = setup();
+    s.state.row = { ...row, status: 'blocked' };
+    await expect(change(s)).rejects.toMatchObject({ code: 'conflict' });
+    expect(s.passwords.replace).not.toHaveBeenCalled();
   });
 });

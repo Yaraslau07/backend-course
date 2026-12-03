@@ -55,6 +55,30 @@ export const RATE_LIMIT_POLICIES = {
     windowSeconds: 60,
     spec: 'D95 logout revocations (a write since issue #26), 30 per IP per minute, the refresh number; applied in code so the cookies are always cleared',
   },
+  password_forgot_ip: {
+    by: 'ip',
+    limit: 10,
+    windowSeconds: 3600,
+    spec: 'D97 forgot password: 10 requests per IP per hour (each may send a mail)',
+  },
+  password_reset_emails: {
+    by: 'custom',
+    limit: 5,
+    windowSeconds: 3600,
+    spec: 'D97 password-reset emails: 5 per user per hour, like the other challenge mails; never answered with 429',
+  },
+  password_reset_ip: {
+    by: 'ip',
+    limit: 30,
+    windowSeconds: 60,
+    spec: 'D97 password reset and resend: 30 requests per IP per minute, the login number',
+  },
+  password_admin_reset_user: {
+    by: 'user',
+    limit: 30,
+    windowSeconds: 3600,
+    spec: 'D98 admin password resets: 30 per admin per hour',
+  },
   profile_read_self: {
     by: 'custom',
     limit: 120,

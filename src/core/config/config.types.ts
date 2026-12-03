@@ -44,6 +44,7 @@ export interface AppConfig {
   LOGIN_CHALLENGE_HMAC_KEY: string;
   EMAIL_CHANGE_HMAC_KEY: string;
   DELETION_CHALLENGE_HMAC_KEY: string;
+  PASSWORD_RESET_HMAC_KEY: string;
 
   /* Admin user list cursor key ring */
   USER_LIST_CURSOR_ACTIVE_KEY_ID: string;
@@ -62,6 +63,7 @@ export interface AppConfig {
   LOGIN_EMAIL_CONFIRMATION_METHOD: ConfirmationMethod;
   EMAIL_CHANGE_METHOD: ConfirmationMethod;
   DELETION_CONFIRMATION_METHOD: ConfirmationMethod;
+  PASSWORD_RESET_METHOD: ConfirmationMethod;
   REGISTRATION_RATE_LIMIT_PER_HOUR: number;
   RBAC_BOOTSTRAP_ADMIN_USER_ID?: string;
   DELETION_WORKER_LEASE_SECONDS: number;

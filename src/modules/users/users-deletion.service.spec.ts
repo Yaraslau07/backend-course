@@ -359,7 +359,8 @@ describe('UsersDeletionService (spec 1.6)', () => {
         challengeId,
         'confirmed',
       );
-      expect(s.challenges.consumeOutstanding).toHaveBeenCalledTimes(4);
+      // Every other scenario as user_inactive (password reset included, #25), then deletion.
+      expect(s.challenges.consumeOutstanding).toHaveBeenCalledTimes(5);
     });
 
     it('replays an existing key for the same user and refuses one for another user', async () => {

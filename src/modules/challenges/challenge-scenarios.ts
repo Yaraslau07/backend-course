@@ -49,6 +49,13 @@ export const CHALLENGE_SCENARIOS: Record<
     tokenCarriesId: true,
     logIds: false,
   },
+  password_reset: {
+    table: 'password_reset_challenges',
+    hmacKey: 'PASSWORD_RESET_HMAC_KEY',
+    idField: 'challengeId',
+    tokenCarriesId: true,
+    logIds: true,
+  },
 };
 
 /** A challenge is valid for 10 minutes from its last send (invariants, "Email challenges"). */

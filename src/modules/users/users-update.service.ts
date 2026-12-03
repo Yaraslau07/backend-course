@@ -25,6 +25,8 @@ import {
 import { MailService, MailUnavailableError } from '@/core/mail/mail.service';
 import { StepUpAuth } from '@/modules/auth/step-up';
 import { AuthSessions } from '@/modules/auth/auth-sessions';
+import { PasswordHasher } from '@/modules/auth/password-hasher';
+import { PasswordWriter } from '@/modules/auth/password-writer';
 import {
   TokenService,
   type TokenPair,
@@ -60,7 +62,20 @@ export class UsersUpdateService {
     private readonly tokens: TokenService,
     private readonly mail: MailService,
     private readonly sessions: AuthSessions,
+    private readonly hasher: PasswordHasher,
+    private readonly passwords: PasswordWriter,
   ) {}
+
+  /** Issue #25 (D96). Stub; implemented after the tests. */
+  changePassword(
+    actor: string,
+    target: string,
+    raw: unknown,
+    sessionId: string,
+  ): Promise<TokenPair> {
+    void [actor, target, raw, sessionId, this.hasher, this.passwords];
+    return Promise.reject(new Error('changePassword: not implemented'));
+  }
 
   async patch(
     actor: string,
